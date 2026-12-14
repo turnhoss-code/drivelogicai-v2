@@ -1,0 +1,97 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile data",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "number", "description": "Server timestamp" },
+        "updatedAt": { "type": "number", "description": "Server timestamp" },
+        "isSubscribed": { "type": "boolean" },
+        "subscriptionTier": { "type": "string", "enum": ["free", "pro", "premium"] },
+        "trips": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "User driving trips and events"
+        },
+        "chatHistory": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "Persistent memory of prior chats and conversations"
+        }
+      },
+      "required": ["createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Asynchronous live chat and AI assistant message stored per user",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["live", "chatbot"] },
+        "sender": { "type": "string", "enum": ["user", "ai"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "timestamp": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["userId", "channel", "sender", "text", "timestamp", "createdAt"]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Recorded driving trip",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "startTime": { "type": "number" },
+        "endTime": { "type": "number" },
+        "distance": { "type": "number" },
+        "events": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "sensorData": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["userId", "startTime", "createdAt"]
+    },
+    "MaintenanceTask": {
+      "title": "MaintenanceTask",
+      "description": "Maintenance task for a user's vehicle",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "maxLength": 100 },
+        "intervalMiles": { "type": "number" },
+        "intervalMonths": { "type": "number" },
+        "lastCompletedMiles": { "type": "number" },
+        "lastCompletedDate": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["userId", "name", "type", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles"
+    },
+    "chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Per-user asynchronous live chat and chatbot messages"
+    },
+    "trips/{tripId}": {
+      "schema": { "$ref": "#/entities/Trip" },
+      "description": "Vehicle trips"
+    },
+    "maintenance_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/MaintenanceTask" },
+      "description": "Vehicle maintenance tasks"
+    }
+  }
+}
