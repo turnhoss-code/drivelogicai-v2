@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BrainCircuit, AlertCircle, CheckCircle2, Zap, Thermometer, Gauge, Activity, Bluetooth, AlertTriangle, ShieldCheck, ShieldAlert, Info, Usb, ExternalLink, Sparkles, Download, Check, Loader2 } from 'lucide-react';
+import { BrainCircuit, AlertCircle, CheckCircle2, Zap, Thermometer, Gauge, Activity, Bluetooth, AlertTriangle, ShieldCheck, ShieldAlert, Info, Usb, ExternalLink, Sparkles, Download, Check, Loader2, CloudUpload } from 'lucide-react';
 import { OBDData, SubscriptionTier } from '../types';
 import { runAIDiagnosis, fetchDTCDefinition } from '../services/geminiService';
 import { motion, AnimatePresence } from 'motion/react';
@@ -26,6 +26,7 @@ interface OBDTabProps {
   vehicleModel?: string;
   googleAccessToken?: string | null;
   onLinkDrive?: () => Promise<any> | void;
+  onSaveDiagnosisToDrive?: (filename: string, content: string) => Promise<boolean>;
 }
 
 export default function OBDTab({ 
@@ -46,6 +47,7 @@ export default function OBDTab({
   vehicleModel,
   googleAccessToken,
   onLinkDrive,
+  onSaveDiagnosisToDrive,
 }: OBDTabProps) {
   const [localDiagnosis, setLocalDiagnosis] = useState<string | null>(null);
   const [localIsAnalyzing, setLocalIsAnalyzing] = useState(false);
@@ -62,6 +64,44 @@ export default function OBDTab({
   const [isFetchingDtc, setIsFetchingDtc] = useState<Record<string, boolean>>({});
 
   const [downloadStatus, setDownloadStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [driveSaveStatus, setDriveSaveStatus] = useState<'idle' | 'saving' | 'success' | 'error'>('idle');
+
+  const buildDiagnosisReport = () => {
+    const name = `drivelogic_diagnosis_${new Date().toISOString().slice(0, 10)}_${Date.now()}.md`;
+    const reportContent = `
+# DriveLogicAI Vehicle Diagnosis Report
+**Date:** ${new Date().toLocaleString()}
+**Vehicle:** ${vehicleModel || 'Not specified'}
+**Mileage:** ${totalMileage ? totalMileage.toLocaleString() : 'N/A'} miles
+
+## OBD-II Live Telemetry
+- Speed: ${Math.round(data.speed * 0.621371)} MPH
+- RPM: ${data.rpm} RPM
+- Coolant Temp: ${Math.round((data.coolantTemp * 9 / 5) + 32)} °F (${data.coolantTemp} °C)
+- Throttle Position: ${data.throttlePos.toFixed(1)}%
+- Engine Load: ${data.load.toFixed(1)}%
+- Voltage: ${data.voltage.toFixed(1)} V
+- DTCs: ${data.dtcs.join(', ') || 'No Diagnostic Trouble Codes found.'}
+
+## AI Diagnosis and Recommendations
+${diagnosis || ''}
+    `.trim();
+    return { name, reportContent };
+  };
+
+  const handleSaveDiagnosisToDrive = async () => {
+    if (!diagnosis || !onSaveDiagnosisToDrive) return;
+    setDriveSaveStatus('saving');
+    try {
+      const { name, reportContent } = buildDiagnosisReport();
+      const ok = await onSaveDiagnosisToDrive(name, reportContent);
+      setDriveSaveStatus(ok ? 'success' : 'error');
+      setTimeout(() => setDriveSaveStatus('idle'), 3000);
+    } catch {
+      setDriveSaveStatus('error');
+      setTimeout(() => setDriveSaveStatus('idle'), 3000);
+    }
+  };
 
   const handleDownloadDiagnosis = () => {
     if (!diagnosis) return;
@@ -820,26 +860,49 @@ ${diagnosis}
               <ReactMarkdown>{diagnosis}</ReactMarkdown>
             </div>
             
-            <div className="flex items-center justify-between bg-white/5 p-3 rounded-2xl border border-white/5">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-white/5 p-3 rounded-2xl border border-white/5">
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={16} className="text-car-success" />
+                <CheckCircle2 size={16} className="text-car-success shrink-0" />
                 <span className="text-xs text-white/60">
                   Diagnosis report generated successfully.
                 </span>
               </div>
-              <button
-                onClick={handleDownloadDiagnosis}
-                className={cn(
-                  "flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer",
-                  downloadStatus === 'success' ? "bg-car-success/20 text-car-success border border-car-success/30" :
-                  downloadStatus === 'error' ? "bg-car-danger/20 text-car-danger border border-car-danger/30" :
-                  "bg-white/5 text-white/80 border border-white/10 hover:bg-white/10 hover:text-white"
+              <div className="flex items-center gap-2">
+                {onSaveDiagnosisToDrive && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveDiagnosisToDrive()}
+                    disabled={driveSaveStatus === 'saving'}
+                    className={cn(
+                      "flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer",
+                      driveSaveStatus === 'success' ? "bg-car-success/20 text-car-success border border-car-success/30" :
+                      driveSaveStatus === 'error' ? "bg-car-danger/20 text-car-danger border border-car-danger/30" :
+                      "bg-car-accent/15 text-car-accent border border-car-accent/30 hover:bg-car-accent/25"
+                    )}
+                    title={googleAccessToken ? "Save report to Google Drive" : "Authorize Google Drive to save report"}
+                  >
+                    {driveSaveStatus === 'saving' ? <Loader2 size={12} className="animate-spin" /> :
+                     driveSaveStatus === 'success' ? <Check size={12} /> : <CloudUpload size={12} />}
+                    {driveSaveStatus === 'saving' ? "Saving..." :
+                     driveSaveStatus === 'success' ? "Saved to Drive" :
+                     driveSaveStatus === 'error' ? "Drive Failed" :
+                     googleAccessToken ? "Save to Drive" : "Connect & Save"}
+                  </button>
                 )}
-              >
-                {downloadStatus === 'success' ? <Check size={12} /> : <Download size={12} />}
-                {downloadStatus === 'success' ? "Downloaded!" :
-                 downloadStatus === 'error' ? "Failed to save" : "Download (.md)"}
-              </button>
+                <button
+                  onClick={handleDownloadDiagnosis}
+                  className={cn(
+                    "flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer",
+                    downloadStatus === 'success' ? "bg-car-success/20 text-car-success border border-car-success/30" :
+                    downloadStatus === 'error' ? "bg-car-danger/20 text-car-danger border border-car-danger/30" :
+                    "bg-white/5 text-white/80 border border-white/10 hover:bg-white/10 hover:text-white"
+                  )}
+                >
+                  {downloadStatus === 'success' ? <Check size={12} /> : <Download size={12} />}
+                  {downloadStatus === 'success' ? "Downloaded!" :
+                   downloadStatus === 'error' ? "Failed to save" : "Download (.md)"}
+                </button>
+              </div>
             </div>
           </motion.div>
         ) : (

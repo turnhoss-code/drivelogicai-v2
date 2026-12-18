@@ -1,4 +1,5 @@
 import { OBDData, Trip } from "../types";
+import { apiUrl } from "./apiClient";
 
 function getHeaders(): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -20,7 +21,7 @@ export const processVoiceCommand = async (
   options?: { model?: string; role?: string }
 ) => {
   try {
-    const res = await fetch("/api/v1/cmd", {
+    const res = await fetch(apiUrl("/api/v1/cmd"), {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify({ 
@@ -45,7 +46,7 @@ export const processVoiceCommand = async (
 
 export const runAIDiagnosis = async (data: OBDData, sensorHistory?: { accel: number, gyro: number, timestamp: number }[], vehicleModel?: string) => {
   try {
-    const res = await fetch("/api/v1/analyze", {
+    const res = await fetch(apiUrl("/api/v1/analyze"), {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify({ data, sensorHistory, vehicleModel })
@@ -64,7 +65,7 @@ export const runAIDiagnosis = async (data: OBDData, sensorHistory?: { accel: num
 
 export const fetchDTCDefinition = async (code: string) => {
   try {
-    const res = await fetch("/api/v1/explain-dtc", {
+    const res = await fetch(apiUrl("/api/v1/explain-dtc"), {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify({ code })
@@ -83,7 +84,7 @@ export const fetchDTCDefinition = async (code: string) => {
 
 export const getRouteRecommendation = async (trips: Trip[]) => {
   try {
-    const res = await fetch("/api/v1/route-opt", {
+    const res = await fetch(apiUrl("/api/v1/route-opt"), {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify({ trips })

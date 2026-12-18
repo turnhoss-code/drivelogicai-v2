@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   setDoc,
@@ -95,7 +96,7 @@ export async function loadChatHistory(
   }
 
   try {
-    const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+    const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId), limit(120));
     const snap = await getDocs(q);
     const remote: PersistentChatMessage[] = [];
     snap.forEach((docSnap) => {
@@ -146,7 +147,7 @@ export function subscribeToChatHistory(
     return () => {};
   }
 
-  const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+  const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId), limit(120));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -259,7 +260,7 @@ export async function clearPersistentHistory(
   // Run Firestore cleanup asynchronously without blocking UI reset
   void (async () => {
     try {
-      const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+      const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId), limit(250));
       const snap = await getDocs(q);
       const targets = snap.docs.filter((d) => d.data()?.channel === channel);
       if (targets.length === 0) return;

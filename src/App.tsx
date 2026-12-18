@@ -21,12 +21,33 @@ import { MaintenanceTask } from './types';
 import { TripSummaryModal } from './components/TripSummaryModal';
 import { INITIAL_SEED_TRIPS } from './data/seedTrips';
 import { MapsProvider, useMapsStatus } from './components/MapOverlays';
-import { auth, googleProvider, db, signInWithGooglePopupSafe, getCachedAccessToken, clearCachedAccessToken } from './firebase';
+import {
+  auth,
+  db,
+  signInWithGooglePopupSafe,
+  requestSeparateDriveOAuthToken,
+  revokeDriveOAuthToken,
+  getCachedAccessToken,
+  clearCachedAccessToken,
+} from './firebase';
 import { onAuthStateChanged, User, signOut } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from './lib/firestore';
-import { GoogleDriveFile, createDriveFile, listDriveFiles, deleteDriveFile, downloadDriveFile } from './services/googleDriveService';
-import { Cloud, CloudUpload, HardDrive, RotateCw, Trash2, FolderSync, Mic } from 'lucide-react';
+import {
+  DriveApiError,
+  GoogleDriveAccountInfo,
+  GoogleDriveFile,
+  createDriveFile,
+  deleteDriveFile,
+  downloadDriveFile,
+  getDriveAccountInfo,
+  listDriveFiles,
+  updateDriveFile,
+} from './services/googleDriveService';
+import { ConfirmActionModal } from './components/ConfirmActionModal';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { GoogleDrivePanel } from './components/GoogleDrivePanel';
+import { Mic } from 'lucide-react';
 
 const ENV_MAPS_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || import.meta.env.VITE_MAPS_API_KEY || '';
 
@@ -170,61 +191,164 @@ function AppContent({
   });
 
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(() => getCachedAccessToken());
+  const [driveAccount, setDriveAccount] = useState<GoogleDriveAccountInfo | null>(null);
   const [driveBackups, setDriveBackups] = useState<GoogleDriveFile[]>([]);
+  const [driveScopeMode, setDriveScopeMode] = useState<'drivelogic' | 'all'>('drivelogic');
+  const [driveSearchQuery, setDriveSearchQuery] = useState('');
   const [isLoadingBackups, setIsLoadingBackups] = useState(false);
   const [isLinkingDrive, setIsLinkingDrive] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [backupStatusMsg, setBackupStatusMsg] = useState<string | null>(null);
+  const [driveAuthError, setDriveAuthError] = useState<string | null>(null);
 
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    items?: string[];
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'accent';
+    onConfirm: () => Promise<void>;
+    onCancel?: () => void;
+  } | null>(null);
+  const [isConfirmProcessing, setIsConfirmProcessing] = useState(false);
 
-  const linkGoogleDrive = async () => {
+  const handleDriveApiFailure = (error: unknown, fallbackMessage: string) => {
+    if (error instanceof DriveApiError && error.isUnauthorized) {
+      clearCachedAccessToken();
+      setGoogleAccessToken(null);
+      setDriveAccount(null);
+      setDriveAuthError('Your Google Drive session expired or was revoked. Please reconnect Google Drive.');
+      setBackupStatusMsg(null);
+      return;
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    setBackupStatusMsg(`${fallbackMessage} (${msg})`);
+  };
+
+  const formatDriveOAuthError = (error: any): string => {
+    const code = error?.code || '';
+    const msg = error?.message || String(error);
+    if (code === 'auth/popup-closed-by-user') {
+      return 'Google Drive authorization window was closed before completing.';
+    }
+    if (code === 'auth/access-denied') {
+      return 'Google Drive permissions were declined. Grant Drive access to enable cloud sync.';
+    }
+    if (
+      code === 'auth/cancelled-popup-request' ||
+      code === 'auth/popup-blocked' ||
+      code === 'auth/web-storage-unsupported' ||
+      msg.includes('INTERNAL ASSERTION FAILED') ||
+      msg.includes('popup-blocked') ||
+      msg.includes('blocked the Google OAuth popup')
+    ) {
+      return "Browser blocked the popup inside this preview frame. Click 'Open App in New Tab' to connect Google Drive.";
+    }
+    return `Google Drive authorization unavailable: ${msg}`;
+  };
+
+  const linkSeparateDriveOAuth = async (): Promise<string | null> => {
     if (isLinkingDrive || isSigningIn) {
       return googleAccessToken || getCachedAccessToken();
     }
     setIsLinkingDrive(true);
-    setBackupStatusMsg("Opening Google Drive authorization...");
+    setDriveAuthError(null);
+    setBackupStatusMsg('Opening separate Google Drive OAuth authorization...');
     try {
-      const result = await signInWithGooglePopupSafe();
-      if (result?.accessToken) {
-        setGoogleAccessToken(result.accessToken);
-        setBackupStatusMsg("Connected Google Drive successfully!");
+      const token = await requestSeparateDriveOAuthToken({ prompt: 'select_account' });
+      if (token) {
+        setGoogleAccessToken(token);
+        setBackupStatusMsg('Connected Google Drive via OAuth!');
         setTimeout(() => setBackupStatusMsg(null), 3500);
-        return result.accessToken;
-      } else {
-        setBackupStatusMsg("Signed in, but Google Drive token was not granted. Please try again.");
+        return token;
       }
+      setBackupStatusMsg('Google Drive token was not granted. Please try again.');
     } catch (error: any) {
-      const code = error?.code || '';
-      const msg = error?.message || String(error);
-      if (code === 'auth/popup-closed-by-user') {
-        setBackupStatusMsg("Google Drive sign-in window was closed before completing.");
-      } else if (
-        code === 'auth/cancelled-popup-request' ||
-        code === 'auth/popup-blocked' ||
-        code === 'auth/web-storage-unsupported' ||
-        msg.includes('INTERNAL ASSERTION FAILED') ||
-        msg.includes('popup-blocked')
-      ) {
-        setBackupStatusMsg("Browser blocked the popup inside this preview frame. Click 'Open in New Tab' to connect Google Drive.");
-      } else {
-        setBackupStatusMsg(`Google Drive connection unavailable: ${msg}`);
-      }
+      setBackupStatusMsg(formatDriveOAuthError(error));
     } finally {
       setIsLinkingDrive(false);
     }
     return null;
   };
 
-  const loadDriveBackups = async (token?: string) => {
-    const activeToken = token || googleAccessToken;
+  const linkGoogleDrive = async (): Promise<string | null> => {
+    if (isLinkingDrive || isSigningIn) {
+      return googleAccessToken || getCachedAccessToken();
+    }
+    // For non-Google users (guest/local mode), use separate Google OAuth without replacing their session
+    if (!user || (user as any).isDemo) {
+      return linkSeparateDriveOAuth();
+    }
+
+    setIsLinkingDrive(true);
+    setDriveAuthError(null);
+    setBackupStatusMsg('Opening Google Drive authorization...');
+    try {
+      const result = await signInWithGooglePopupSafe();
+      if (result?.accessToken) {
+        setGoogleAccessToken(result.accessToken);
+        setBackupStatusMsg('Connected Google Drive successfully!');
+        setTimeout(() => setBackupStatusMsg(null), 3500);
+        return result.accessToken;
+      }
+      setBackupStatusMsg('Signed in, but Google Drive token was not granted. Please try again.');
+    } catch (error: any) {
+      setBackupStatusMsg(formatDriveOAuthError(error));
+    } finally {
+      setIsLinkingDrive(false);
+    }
+    return null;
+  };
+
+  const handleDisconnectDrive = async () => {
+    await revokeDriveOAuthToken(googleAccessToken);
+    setGoogleAccessToken(null);
+    setDriveAccount(null);
+    setDriveBackups([]);
+    setDriveAuthError(null);
+    setBackupStatusMsg('Disconnected Google Drive.');
+    setTimeout(() => setBackupStatusMsg(null), 3000);
+  };
+
+  const handleSignOut = async () => {
+    await revokeDriveOAuthToken(googleAccessToken);
+    setGoogleAccessToken(null);
+    setDriveAccount(null);
+    setDriveBackups([]);
+    setDriveAuthError(null);
+    setShowSettings(false);
+    if (user && (user as any).isDemo) {
+      setUser(null);
+    } else {
+      await signOut(auth);
+    }
+  };
+
+  const loadDriveBackups = async (
+    tokenOverride?: string,
+    modeOverride?: 'drivelogic' | 'all',
+    searchOverride?: string
+  ) => {
+    const activeToken = tokenOverride || googleAccessToken;
     if (!activeToken) return;
     setIsLoadingBackups(true);
     try {
-      const files = await listDriveFiles(activeToken);
+      const [files, account] = await Promise.all([
+        listDriveFiles(activeToken, {
+          scopeMode: modeOverride ?? driveScopeMode,
+          searchQuery: searchOverride ?? driveSearchQuery,
+        }),
+        driveAccount ? Promise.resolve(driveAccount) : getDriveAccountInfo(activeToken).catch(() => null),
+      ]);
       setDriveBackups(files);
+      if (account) {
+        setDriveAccount(account);
+      }
+      setDriveAuthError(null);
     } catch (error) {
-      console.error("Failed to load backups", error);
+      console.error('Failed to load backups', error);
+      handleDriveApiFailure(error, 'Failed to load files from Google Drive.');
     } finally {
       setIsLoadingBackups(false);
     }
@@ -232,20 +356,90 @@ function AppContent({
 
   useEffect(() => {
     if (googleAccessToken) {
-      loadDriveBackups();
+      void loadDriveBackups(googleAccessToken, driveScopeMode, driveSearchQuery);
     } else {
       setDriveBackups([]);
+      setDriveAccount(null);
     }
-  }, [googleAccessToken]);
+  }, [googleAccessToken, driveScopeMode]);
+
+  const performCreateOrUpdateDriveFile = async (
+    token: string,
+    name: string,
+    mimeType: string,
+    content: string,
+    description: string
+  ): Promise<boolean> => {
+    const existing = driveBackups.find((f) => f.name.toLowerCase() === name.toLowerCase());
+    if (existing) {
+      return await new Promise<boolean>((resolve) => {
+        setPendingConfirm({
+          title: 'Overwrite Existing Drive File?',
+          description: 'A file with this exact name already exists in your Google Drive. Do you want to replace its contents?',
+          items: [existing.name],
+          confirmLabel: 'Overwrite File',
+          variant: 'warning',
+          onCancel: () => {
+            setBackupStatusMsg(null);
+            resolve(false);
+          },
+          onConfirm: async () => {
+            setBackupStatusMsg(`Updating "${existing.name}" on Google Drive...`);
+            try {
+              await updateDriveFile(token, existing.id, mimeType, content);
+              setBackupStatusMsg(`Updated "${existing.name}" on Google Drive.`);
+              await loadDriveBackups(token);
+              setTimeout(() => setBackupStatusMsg(null), 3000);
+              resolve(true);
+            } catch (error) {
+              handleDriveApiFailure(error, 'Failed to update file on Google Drive.');
+              resolve(false);
+            }
+          },
+        });
+      });
+    }
+
+    await createDriveFile(token, name, mimeType, content, description);
+    await loadDriveBackups(token);
+    return true;
+  };
+
+  const saveContentToDrive = async (
+    filename: string,
+    mimeType: string,
+    content: string,
+    description: string
+  ): Promise<boolean> => {
+    let token = googleAccessToken;
+    if (!token || driveAuthError) {
+      token = await linkGoogleDrive();
+    }
+    if (!token) return false;
+
+    setBackupStatusMsg(`Saving "${filename}" to Google Drive...`);
+    try {
+      const ok = await performCreateOrUpdateDriveFile(token, filename, mimeType, content, description);
+      if (ok) {
+        setBackupStatusMsg(`Saved "${filename}" to Google Drive!`);
+        setTimeout(() => setBackupStatusMsg(null), 3000);
+      }
+      return ok;
+    } catch (error) {
+      console.error('Save to Drive failed', error);
+      handleDriveApiFailure(error, 'Failed to save file to Google Drive.');
+      return false;
+    }
+  };
 
   const backupAllData = async () => {
     let token = googleAccessToken;
-    if (!token) {
+    if (!token || driveAuthError) {
       token = await linkGoogleDrive();
     }
     if (!token) return;
 
-    setBackupStatusMsg("Creating backup on Google Drive...");
+    setBackupStatusMsg('Creating backup on Google Drive...');
     try {
       const backupData = {
         trips,
@@ -256,64 +450,124 @@ function AppContent({
       };
       const name = `drivelogic_all_backup_${new Date().toISOString().slice(0, 10)}_${Date.now()}.json`;
       await createDriveFile(token, name, 'application/json', JSON.stringify(backupData, null, 2));
-      setBackupStatusMsg("Backup created successfully!");
-      loadDriveBackups(token);
+      setBackupStatusMsg('Backup created successfully!');
+      await loadDriveBackups(token);
       setTimeout(() => setBackupStatusMsg(null), 3000);
     } catch (error) {
-      console.error("Backup failed", error);
-      setBackupStatusMsg("Backup failed. Please check connection.");
+      console.error('Backup failed', error);
+      handleDriveApiFailure(error, 'Backup failed. Please check connection.');
     }
   };
 
-  const restoreBackup = async (fileId: string, name: string) => {
-    if (!googleAccessToken) return;
-    const confirmed = window.confirm(`Are you sure you want to restore "${name}"? This will overwrite your current local trips, mileage, and maintenance logs.`);
-    if (!confirmed) return;
+  const handleUploadLocalFileToDrive = async (file: File) => {
+    let token = googleAccessToken;
+    if (!token || driveAuthError) {
+      token = await linkGoogleDrive();
+    }
+    if (!token) return;
 
-    setBackupStatusMsg("Restoring backup...");
     try {
-      const contentStr = await downloadDriveFile(googleAccessToken, fileId);
-      const data = JSON.parse(contentStr);
-      
-      if (data.trips) {
-        setTrips(data.trips);
-        localStorage.setItem('ztcd_trips', JSON.stringify(data.trips));
-      }
-      if (data.damageHistory) {
-        setDamageHistory(data.damageHistory);
-      }
-      if (data.maintenanceTasks) {
-        setMaintenanceTasks(data.maintenanceTasks);
-        localStorage.setItem('ztcd_maintenance', JSON.stringify(data.maintenanceTasks));
-      }
-      if (data.mileage) {
-        setTotalMileage(data.mileage);
-        localStorage.setItem('ztcd_mileage', data.mileage.toString());
-      }
-      
-      setBackupStatusMsg("Backup restored successfully!");
-      setTimeout(() => setBackupStatusMsg(null), 4000);
+      const content = await file.text();
+      await saveContentToDrive(
+        file.name,
+        file.type || 'text/plain',
+        content,
+        'Uploaded from DriveLogicAI'
+      );
     } catch (error) {
-      console.error("Restore failed", error);
-      setBackupStatusMsg("Failed to restore backup. Invalid file format.");
+      handleDriveApiFailure(error, 'Failed to read or upload selected file.');
     }
   };
 
-  const deleteBackup = async (fileId: string, name: string) => {
+  const handleDownloadDriveFile = async (file: GoogleDriveFile) => {
     if (!googleAccessToken) return;
-    const confirmed = window.confirm(`Are you sure you want to permanently delete "${name}" from Google Drive?`);
-    if (!confirmed) return;
-
-    setBackupStatusMsg("Deleting backup...");
+    setBackupStatusMsg(`Downloading "${file.name}"...`);
     try {
-      await deleteDriveFile(googleAccessToken, fileId);
-      setBackupStatusMsg("Backup deleted successfully.");
-      loadDriveBackups();
-      setTimeout(() => setBackupStatusMsg(null), 3000);
+      const content = await downloadDriveFile(googleAccessToken, file.id, file.mimeType);
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setBackupStatusMsg(`Downloaded "${file.name}".`);
+      setTimeout(() => setBackupStatusMsg(null), 2500);
     } catch (error) {
-      console.error("Delete failed", error);
-      setBackupStatusMsg("Failed to delete backup.");
+      console.error('Download failed', error);
+      handleDriveApiFailure(error, 'Failed to download file from Google Drive.');
     }
+  };
+
+  const restoreBackup = (file: GoogleDriveFile) => {
+    if (!googleAccessToken) return;
+    setPendingConfirm({
+      title: 'Restore Cloud Backup?',
+      description:
+        'Restoring this backup from Google Drive will overwrite your current local trips, mileage, damage history, and maintenance tasks.',
+      items: [file.name],
+      confirmLabel: 'Restore Backup',
+      variant: 'warning',
+      onConfirm: async () => {
+        setBackupStatusMsg('Restoring backup...');
+        try {
+          const contentStr = await downloadDriveFile(googleAccessToken, file.id, file.mimeType);
+          const data = JSON.parse(contentStr);
+
+          if (data.trips) {
+            setTrips(data.trips);
+            localStorage.setItem('ztcd_trips', JSON.stringify(data.trips));
+          }
+          if (data.damageHistory) {
+            setDamageHistory(data.damageHistory);
+          }
+          if (data.maintenanceTasks) {
+            setMaintenanceTasks(data.maintenanceTasks);
+            localStorage.setItem('ztcd_maintenance', JSON.stringify(data.maintenanceTasks));
+          }
+          if (data.mileage) {
+            setTotalMileage(data.mileage);
+            localStorage.setItem('ztcd_mileage', data.mileage.toString());
+          }
+
+          setBackupStatusMsg('Backup restored successfully!');
+          setTimeout(() => setBackupStatusMsg(null), 4000);
+        } catch (error) {
+          console.error('Restore failed', error);
+          if (error instanceof DriveApiError && error.isUnauthorized) {
+            handleDriveApiFailure(error, 'Session expired.');
+          } else {
+            setBackupStatusMsg('Failed to restore backup. Invalid file format.');
+          }
+        }
+      },
+    });
+  };
+
+  const deleteBackup = (file: GoogleDriveFile) => {
+    if (!googleAccessToken) return;
+    setPendingConfirm({
+      title: 'Delete File from Google Drive?',
+      description:
+        'This will permanently remove the selected file from your Google Drive. This action cannot be undone.',
+      items: [file.name],
+      confirmLabel: 'Delete File',
+      variant: 'danger',
+      onConfirm: async () => {
+        setBackupStatusMsg('Deleting file from Google Drive...');
+        try {
+          await deleteDriveFile(googleAccessToken, file.id);
+          setBackupStatusMsg('File deleted from Google Drive.');
+          await loadDriveBackups();
+          setTimeout(() => setBackupStatusMsg(null), 3000);
+        } catch (error) {
+          console.error('Delete failed', error);
+          handleDriveApiFailure(error, 'Failed to delete file from Google Drive.');
+        }
+      },
+    });
   };
   const [maintenanceTasks, setMaintenanceTasks] = useState<MaintenanceTask[]>(() => {
     const saved = localStorage.getItem('ztcd_maintenance');
@@ -394,7 +648,7 @@ function AppContent({
         );
 
         // Asynchronous real-time Firestore pull for recorded trips
-        const tripsQuery = query(collection(db, 'trips'), where('userId', '==', uid));
+        const tripsQuery = query(collection(db, 'trips'), where('userId', '==', uid), limit(50));
         unsubTrips = onSnapshot(
           tripsQuery,
           (snap) => {
@@ -448,6 +702,51 @@ function AppContent({
     };
   }, []);
 
+  // Standard + modern ELM327 BLE 4.0/5.x GATT Service UUIDs (Android 12-16 compatible)
+  const ELM327_BLE_SERVICES = [
+    '0000fff0-0000-1000-8000-00805f9b34fb', // Viecar / Vgate iCar Pro BLE
+    '0000ffe0-0000-1000-8000-00805f9b34fb', // HM-10 / Veepeak / IOS-Vlink BLE
+    '000018f0-0000-1000-8000-00805f9b34fb', // Standard OBD-II BLE
+    '6e400001-b5a3-f393-e0a9-e50e24dcca9e', // Nordic UART / Vlinker BLE
+    '49535343-fe7d-4ae5-8fa9-9fafd205e455', // ISSC / Microchip Transparent UART (ELM327 5.x)
+    'e7810a71-73ae-499d-8c15-faa9aef0c3f2', // Dual-mode ELM327 BLE
+    'bef8d6c9-9c21-4c9e-b632-bd58c1009f9f', // Beken / Carista BLE
+  ];
+
+  const resolveElm327Characteristics = async (server: BluetoothRemoteGATTServer) => {
+    const services = await server.getPrimaryServices();
+    if (!services || services.length === 0) return null;
+
+    // Sort known ELM327 GATT services ahead of generic GAP/GATT/DeviceInfo services
+    const orderedServices = [...services].sort((a, b) => {
+      const aKnown = ELM327_BLE_SERVICES.includes(a.uuid.toLowerCase()) ? 0 : 1;
+      const bKnown = ELM327_BLE_SERVICES.includes(b.uuid.toLowerCase()) ? 0 : 1;
+      return aKnown - bKnown;
+    });
+
+    for (const service of orderedServices) {
+      try {
+        const characteristics = await service.getCharacteristics();
+        let writeChar: BluetoothRemoteGATTCharacteristic | undefined;
+        let notifyChar: BluetoothRemoteGATTCharacteristic | undefined;
+        for (const char of characteristics) {
+          if (!writeChar && (char.properties.writeWithoutResponse || char.properties.write)) {
+            writeChar = char;
+          }
+          if (!notifyChar && (char.properties.notify || char.properties.indicate)) {
+            notifyChar = char;
+          }
+        }
+        if (writeChar && notifyChar) {
+          return { writeChar, notifyChar };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  };
+
   // Auto-detect and reconnect previously authorized ELM327 BLE modules on startup
   useEffect(() => {
     if (!user) return;
@@ -457,7 +756,7 @@ function AppContent({
         if (bt && typeof bt.getDevices === 'function') {
           const devices: BluetoothDevice[] = await bt.getDevices();
           const elmDevice = devices.find(d =>
-            !d.name || /obd|elm|vlink|ios-vlink|viecar|konnwei|carista|ble/i.test(d.name)
+            !d.name || /obd|elm|vlink|vlinker|ios-vlink|viecar|veepeak|vgate|konnwei|carista|ble/i.test(d.name)
           ) || devices[0];
           if (elmDevice && elmDevice.gatt) {
             setConnectionStatus('connecting');
@@ -467,21 +766,14 @@ function AppContent({
               protocolStatus: 'auto_sensing',
             }));
             const server = await elmDevice.gatt.connect();
-            const services = await server.getPrimaryServices();
-            if (services.length > 0) {
-              const characteristics = await services[0].getCharacteristics();
-              let writeChar: BluetoothRemoteGATTCharacteristic | undefined;
-              let notifyChar: BluetoothRemoteGATTCharacteristic | undefined;
-              for (const char of characteristics) {
-                if (char.properties.write || char.properties.writeWithoutResponse) writeChar = char;
-                if (char.properties.notify || char.properties.indicate) notifyChar = char;
-              }
-              if (writeChar && notifyChar) {
-                setBluetoothDevice(elmDevice);
-                setIsSimulation(false);
-                setConnectionStatus('connected');
-                startOBDPoll(writeChar, notifyChar, elmDevice.name || 'ELM327 BLE');
-              }
+            const chars = await resolveElm327Characteristics(server);
+            if (chars) {
+              setBluetoothDevice(elmDevice);
+              setIsSimulation(false);
+              setConnectionStatus('connected');
+              startOBDPoll(chars.writeChar, chars.notifyChar, elmDevice.name || 'ELM327 BLE');
+            } else {
+              setConnectionStatus('disconnected');
             }
           }
         }
@@ -927,23 +1219,15 @@ function AppContent({
         detectedProtocol: 'Scanning ELM327 BLE GATT...',
       }));
 
-      const ELM327_SERVICES = [
-        '0000fff0-0000-1000-8000-00805f9b34fb', // Viecar / Vgate BLE
-        '0000ffe0-0000-1000-8000-00805f9b34fb', // HM-10 / IOS-Vlink ELM327 BLE
-        '000018f0-0000-1000-8000-00805f9b34fb', // Standard OBD-II BLE
-        '6e400001-b5a3-f393-e0a9-e50e24dcca9e', // Nordic UART BLE ELM327
-        'e7810a71-73ae-499d-8c15-faa9aef0c3f2', // Dual-mode ELM327 BLE
-      ];
-
       const device = await navigator.bluetooth.requestDevice({
         acceptAllDevices: true,
-        optionalServices: ELM327_SERVICES
+        optionalServices: ELM327_BLE_SERVICES
       }).catch(err => {
         if (err.name === 'NotFoundError') {
           throw new Error("No device selected or found. Ensure your ELM327 BLE adapter is powered on.");
         }
         if (err.name === 'SecurityError') {
-          throw new Error("Bluetooth permission denied. Please allow Bluetooth access in your browser settings.");
+          throw new Error("Bluetooth permission denied. Please allow Bluetooth & Nearby Devices permissions in Android Settings.");
         }
         throw err;
       });
@@ -1005,38 +1289,14 @@ function AppContent({
       };
 
       const server = await connectGattWithRetry(2, 15000);
-      const services = await server.getPrimaryServices();
-      
-      if (!services || services.length === 0) throw new Error("No compatible ELM327 OBD-II services found on this device.");
-      
-      let writeChar: BluetoothRemoteGATTCharacteristic | undefined;
-      let notifyChar: BluetoothRemoteGATTCharacteristic | undefined;
-
-      for (const service of services) {
-        try {
-          const characteristics = await service.getCharacteristics();
-          for (const char of characteristics) {
-            if (!writeChar && (char.properties.write || char.properties.writeWithoutResponse)) {
-              writeChar = char;
-            }
-            if (!notifyChar && (char.properties.notify || char.properties.indicate)) {
-              notifyChar = char;
-            }
-          }
-          if (writeChar && notifyChar) break;
-        } catch {
-          // Skip restricted/system GATT services that block characteristic reads
-          continue;
-        }
-      }
-
-      if (!writeChar || !notifyChar) throw new Error("No suitable ELM327 UART characteristics found.");
+      const chars = await resolveElm327Characteristics(server);
+      if (!chars) throw new Error("No suitable ELM327 UART characteristics found.");
 
       setBluetoothDevice(device);
       setIsSimulation(false);
       setConnectionStatus('connected');
-      
-      startOBDPoll(writeChar, notifyChar, device.name || 'ELM327 BLE Module');
+
+      startOBDPoll(chars.writeChar, chars.notifyChar, device.name || 'ELM327 BLE Module');
     } catch (error) {
       setConnectionStatus('disconnected');
       setObdData(prev => ({
@@ -1308,11 +1568,13 @@ function AppContent({
   const startOBDPoll = async (writeChar: BluetoothRemoteGATTCharacteristic, notifyChar: BluetoothRemoteGATTCharacteristic, deviceName = 'ELM327 BLE') => {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
+    const ATT_MTU_PAYLOAD = 20; // Safe 20-byte chunk size for Android default 23-byte ATT MTU
     let buffer = '';
     let isWaitingForPrompt = false;
-    let commandQueue: string[] = [];
+    const commandQueue: string[] = [];
     let isProcessingQueue = false;
     let isPollingActive = true;
+    let commandTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
     setObdData(prev => ({
       ...prev,
@@ -1320,22 +1582,47 @@ function AppContent({
       protocolStatus: 'auto_sensing',
     }));
 
+    const writeChunkedCommand = async (rawPayload: string) => {
+      const encoded = encoder.encode(rawPayload);
+      for (let offset = 0; offset < encoded.length; offset += ATT_MTU_PAYLOAD) {
+        const chunk = encoded.subarray(offset, offset + ATT_MTU_PAYLOAD);
+        if (writeChar.properties.writeWithoutResponse && typeof writeChar.writeValueWithoutResponse === 'function') {
+          await writeChar.writeValueWithoutResponse(chunk);
+        } else if (typeof (writeChar as any).writeValueWithResponse === 'function') {
+          await (writeChar as any).writeValueWithResponse(chunk);
+        } else {
+          await writeChar.writeValue(chunk);
+        }
+        if (offset + ATT_MTU_PAYLOAD < encoded.length) {
+          await new Promise(resolve => setTimeout(resolve, 12));
+        }
+      }
+    };
+
     const processQueue = async () => {
       if (isProcessingQueue || commandQueue.length === 0 || isWaitingForPrompt || !isPollingActive) return;
-      
+
       isProcessingQueue = true;
       const cmd = commandQueue.shift();
       if (cmd) {
         isWaitingForPrompt = true;
-        try {
-          if (writeChar.properties.writeWithoutResponse) {
-            await writeChar.writeValueWithoutResponse(encoder.encode(cmd + '\r'));
-          } else {
-            await writeChar.writeValue(encoder.encode(cmd + '\r'));
+        if (commandTimeoutId) clearTimeout(commandTimeoutId);
+        commandTimeoutId = setTimeout(() => {
+          if (isWaitingForPrompt) {
+            isWaitingForPrompt = false;
+            buffer = '';
+            void processQueue();
           }
+        }, 2500);
+        try {
+          await writeChunkedCommand(cmd + '\r');
         } catch (e) {
           console.warn("Command failed:", cmd, e);
-          isWaitingForPrompt = false; // Reset on failure
+          isWaitingForPrompt = false;
+          if (commandTimeoutId) {
+            clearTimeout(commandTimeoutId);
+            commandTimeoutId = null;
+          }
         }
       }
       isProcessingQueue = false;
@@ -1344,26 +1631,30 @@ function AppContent({
     const handleData = (event: Event) => {
       const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
       if (!value) return;
-      
+
       const chunk = decoder.decode(value);
       buffer += chunk;
 
       if (buffer.includes('>')) {
+        if (commandTimeoutId) {
+          clearTimeout(commandTimeoutId);
+          commandTimeoutId = null;
+        }
         parseOBDResponse(buffer);
-        buffer = ''; // Reset buffer after prompt
+        buffer = '';
         isWaitingForPrompt = false;
-        processQueue();
+        void processQueue();
       }
     };
 
-    if (notifyChar.properties.notify) {
+    if (notifyChar.properties.notify || notifyChar.properties.indicate) {
       await notifyChar.startNotifications();
       notifyChar.addEventListener('characteristicvaluechanged', handleData);
     }
 
     const queueCommand = (cmd: string) => {
       commandQueue.push(cmd);
-      processQueue();
+      void processQueue();
     };
 
     // ELM327 Initial Setup & Automatic Vehicle Protocol Sensing
@@ -1380,10 +1671,16 @@ function AppContent({
     const pollInterval = setInterval(() => {
       if (!writeChar.service.device.gatt?.connected) {
         clearInterval(pollInterval);
+        if (commandTimeoutId) clearTimeout(commandTimeoutId);
         isPollingActive = false;
+        try {
+          notifyChar.removeEventListener('characteristicvaluechanged', handleData);
+        } catch {
+          // ignore
+        }
         return;
       }
-      
+
       // Only queue new commands if the queue is relatively empty to prevent buildup
       if (commandQueue.length < 3) {
         queueCommand('010C'); // RPM
@@ -1392,7 +1689,7 @@ function AppContent({
         queueCommand('0104'); // Load
         queueCommand('0111'); // Throttle
         queueCommand('ATRV'); // Voltage
-        
+
         // Poll readiness and DTCs less frequently
         if (Math.random() > 0.9) {
           queueCommand('0101'); // Readiness
@@ -1448,6 +1745,7 @@ function AppContent({
     setIsSigningIn(true);
     try {
       setLoginError(null);
+      setDriveAuthError(null);
       const result = await signInWithGooglePopupSafe();
       if (result?.accessToken) {
         setGoogleAccessToken(result.accessToken);
@@ -1456,7 +1754,7 @@ function AppContent({
       const code = error?.code || '';
       const msg = error?.message || String(error);
       if (code === 'auth/popup-closed-by-user') {
-        setLoginError("Sign-in window was closed before completing. Click 'Sign in with Google' to try again, or use Demo Mode.");
+        setLoginError("Sign-in window was closed before completing. Click 'Sign in with Google' to try again, or choose a non-Google option below.");
       } else if (
         code === 'auth/cancelled-popup-request' ||
         code === 'auth/popup-blocked' ||
@@ -1464,7 +1762,7 @@ function AppContent({
         msg.includes('INTERNAL ASSERTION FAILED') ||
         msg.includes('popup-blocked')
       ) {
-        setLoginError("Login failed due to browser popup restrictions inside the preview window. Please open this app in a new tab or use Demo Mode.");
+        setLoginError("Login failed due to browser popup restrictions inside the preview window. Open this app in a new tab or continue without Google.");
       } else {
         setLoginError(`Login failed: ${msg}`);
       }
@@ -1473,13 +1771,32 @@ function AppContent({
     }
   };
 
-  const handleDemoLogin = () => {
-    setUser({
-      uid: 'demo-user',
-      email: 'guest@drivelogic.ai',
-      displayName: 'Guest Driver',
-      isDemo: true
-    } as any);
+  const createNonGoogleUser = () => ({
+    uid: 'non-google-user',
+    email: null,
+    displayName: 'Non-Google Driver',
+    isDemo: true,
+  } as any);
+
+  const handleNonGoogleLogin = () => {
+    setLoginError(null);
+    setUser(createNonGoogleUser());
+  };
+
+  const handleSeparateOAuthLogin = async () => {
+    if (isSigningIn || isLinkingDrive) return;
+    setIsLinkingDrive(true);
+    setLoginError(null);
+    setDriveAuthError(null);
+    try {
+      const token = await requestSeparateDriveOAuthToken({ prompt: 'select_account' });
+      setGoogleAccessToken(token);
+      setUser(createNonGoogleUser());
+    } catch (error: any) {
+      setLoginError(formatDriveOAuthError(error));
+    } finally {
+      setIsLinkingDrive(false);
+    }
   };
 
   if (isAuthLoading) {
@@ -1508,22 +1825,44 @@ function AppContent({
 
         <div className="relative z-10 w-full max-w-sm flex flex-col items-center">
           <h1 className="text-3xl font-bold tracking-tighter text-white mb-2">DriveLogicAI</h1>
-          <p className="text-xs uppercase tracking-[0.2em] text-white/40 font-mono mb-12">Advanced Vehicle Intelligence</p>
-        
-          <div className="w-full space-y-4">
-            <button
+          <p className="text-xs uppercase tracking-[0.2em] text-white/40 font-mono mb-4">Advanced Vehicle Intelligence</p>
+          <p className="text-xs text-white/65 leading-relaxed mb-8 max-w-xs">
+            Sign in with Google to unlock Google Drive telemetry backups, AI diagnostic report storage, and cloud sync — or continue as a non-Google user with separate Google Drive OAuth.
+          </p>
+
+          <div className="w-full space-y-3">
+            <GoogleSignInButton
+              label="Sign in with Google"
+              loadingLabel="Opening Google Sign-In..."
+              isLoading={isSigningIn}
+              disabled={isLinkingDrive}
               onClick={handleLogin}
-              disabled={isSigningIn}
-              className="w-full flex items-center justify-center gap-3 bg-white text-black py-4 rounded-2xl font-semibold hover:bg-gray-100 disabled:opacity-60 transition-colors cursor-pointer"
+            />
+
+            <div className="flex items-center gap-3 py-1">
+              <div className="h-px flex-1 bg-white/10" />
+              <span className="text-[10px] font-mono uppercase tracking-widest text-white/40">
+                Non-Google Users
+              </span>
+              <div className="h-px flex-1 bg-white/10" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSeparateOAuthLogin()}
+              disabled={isSigningIn || isLinkingDrive}
+              className="w-full flex items-center justify-center gap-2 bg-car-accent/15 text-car-accent border border-car-accent/35 py-3 rounded-xl font-semibold hover:bg-car-accent/25 disabled:opacity-60 transition-all cursor-pointer text-xs font-mono uppercase tracking-wider"
             >
-              {isSigningIn ? 'Opening Google Sign-In...' : 'Sign in with Google'}
+              {isLinkingDrive ? 'Opening Google Drive OAuth...' : 'Authorize Google Drive Only (OAuth)'}
             </button>
 
             <button
-              onClick={handleDemoLogin}
-              className="w-full flex items-center justify-center gap-3 bg-white/5 text-white/80 border border-white/10 py-3.5 rounded-2xl font-semibold hover:bg-white/10 transition-all cursor-pointer text-sm font-mono uppercase tracking-wider"
+              type="button"
+              onClick={handleNonGoogleLogin}
+              disabled={isSigningIn || isLinkingDrive}
+              className="w-full flex items-center justify-center gap-3 bg-white/5 text-white/80 border border-white/10 py-3 rounded-xl font-semibold hover:bg-white/10 transition-all cursor-pointer text-xs font-mono uppercase tracking-wider"
             >
-              Continue in Demo Mode
+              Continue without Google
             </button>
 
             {(loginError || isInIframe) && (
@@ -1533,14 +1872,16 @@ function AppContent({
                   <span className="text-xs font-bold uppercase tracking-wider">Iframe Connection Guard</span>
                 </div>
                 <p className="text-[11px] text-white/60 leading-relaxed">
-                  {loginError || "This application is currently running in a preview iframe. Browsers block Google sign-in popups and cookies inside cross-origin frames. Use Demo Mode above to test immediately, or open in a new tab."}
+                  {loginError || "This application is currently running in a preview iframe. Browsers may block Google sign-in popups inside cross-origin frames. Continue without Google above or open in a new tab."}
                 </p>
-                <button
-                  onClick={() => window.open(window.location.href, '_blank')}
-                  className="w-full py-2.5 rounded-xl bg-car-accent/25 hover:bg-car-accent/40 border border-car-accent/30 text-car-accent text-[10px] font-mono font-bold transition-all uppercase tracking-wider cursor-pointer text-center"
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block w-full py-2.5 rounded-xl bg-car-accent/25 hover:bg-car-accent/40 border border-car-accent/30 text-car-accent text-[10px] font-mono font-bold transition-all uppercase tracking-wider text-center"
                 >
                   Open in New Tab to Sign In
-                </button>
+                </a>
               </div>
             )}
           </div>
@@ -1696,6 +2037,9 @@ function AppContent({
                 onSetIsAnalyzing={setIsAnalyzing}
                 googleAccessToken={googleAccessToken}
                 onLinkDrive={linkGoogleDrive}
+                onSaveDiagnosisToDrive={(filename, content) =>
+                  saveContentToDrive(filename, 'text/markdown', content, 'DriveLogicAI Vehicle Diagnostic Report')
+                }
                 totalMileage={totalMileage}
                 vehicleModel={vehicleModel}
               />
@@ -1719,6 +2063,9 @@ function AppContent({
                 onRequestSensorPermission={requestMotionPermission}
                 googleAccessToken={googleAccessToken}
                 onLinkDrive={linkGoogleDrive}
+                onSyncReportToDrive={(filename, content) =>
+                  saveContentToDrive(filename, 'application/json', content, 'DriveLogicAI Damage & Vibration Report')
+                }
               />
             )}
             {activeTab === 'gps' && (
@@ -1850,8 +2197,7 @@ function AppContent({
               loadDriveBackups();
               return 'Refreshing Google Drive backups';
             } else if (args?.action === 'signOut') {
-              if (user && (user as any).isDemo) setUser(null);
-              else signOut(auth);
+              void handleSignOut();
               return 'Signed out of DriveLogic';
             }
           } else if (name === 'controlAssistant' && args?.action === 'openChat') {
@@ -1961,123 +2307,38 @@ function AppContent({
                   <p className="text-[8px] text-white/20">Used for DriveLogic AI diagnostics & web search context</p>
                 </div>
 
-                {/* Google Drive Backup Panel */}
-                <div className="space-y-3 bg-white/5 p-4 rounded-xl border border-white/10">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[10px] uppercase tracking-widest font-mono text-white/60 flex items-center gap-1.5">
-                      <Cloud size={12} className="text-car-cyan" />
-                      Google Drive Cloud Sync
-                    </h3>
-                    {googleAccessToken ? (
-                      <span className="text-[9px] bg-car-success/15 border border-car-success/25 text-car-success px-2 py-0.5 rounded-full font-mono flex items-center gap-1">
-                        <span className="w-1.5 h-1.5 rounded-full bg-car-success animate-pulse" />
-                        ACTIVE
-                      </span>
-                    ) : (
-                      <span className="text-[9px] bg-white/5 border border-white/10 text-white/40 px-2 py-0.5 rounded-full font-mono">
-                        OFFLINE
-                      </span>
-                    )}
-                  </div>
-
-                  {backupStatusMsg && (
-                    <div className="space-y-1.5">
-                      <p className="text-[10px] text-car-accent font-mono bg-car-accent/10 py-1.5 px-2.5 rounded-lg border border-car-accent/20">
-                        {backupStatusMsg}
-                      </p>
-                      {isInIframe && backupStatusMsg.includes('New Tab') && (
-                        <a
-                          href={window.location.href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block w-full py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[9px] font-mono font-bold uppercase tracking-wider text-center transition-colors"
-                        >
-                          Open App in New Tab ↗
-                        </a>
-                      )}
-                    </div>
-                  )}
-
-                  {!googleAccessToken ? (
-                    <div className="space-y-2">
-                      <p className="text-[10px] text-white/40 leading-relaxed">
-                        Connect your Google Account to back up vehicle diagnostics, trip histories, maintenance schedules, and device settings.
-                      </p>
-                      <button
-                        onClick={linkGoogleDrive}
-                        disabled={isLinkingDrive}
-                        className="w-full py-2 px-3 bg-gradient-to-r from-car-accent to-car-accent/80 hover:brightness-110 disabled:opacity-50 active:scale-[0.98] text-white text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        <FolderSync size={14} className={isLinkingDrive ? "animate-spin" : ""} />
-                        {isLinkingDrive ? 'CONNECTING GOOGLE DRIVE...' : 'LINK GOOGLE DRIVE'}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex gap-2">
-                        <button
-                          onClick={backupAllData}
-                          disabled={isLinkingDrive}
-                          className="flex-1 py-2 px-3 bg-white/5 border border-white/10 hover:bg-white/10 text-white text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <CloudUpload size={14} className="text-car-accent" />
-                          Backup All Data
-                        </button>
-                        <button
-                          onClick={() => loadDriveBackups()}
-                          disabled={isLoadingBackups}
-                          className="py-2 px-3 bg-white/5 border border-white/10 hover:bg-white/10 text-white text-xs font-bold rounded-xl transition-all flex items-center justify-center cursor-pointer"
-                          title="Refresh backup list"
-                        >
-                          <RotateCw size={14} className={isLoadingBackups ? "animate-spin text-car-cyan" : "text-car-cyan"} />
-                        </button>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <span className="text-[9px] uppercase tracking-wider text-white/40 font-mono">Available Cloud Backups</span>
-                        
-                        {isLoadingBackups ? (
-                          <div className="text-center py-4 text-xs text-white/30 font-mono">Loading files from Drive...</div>
-                        ) : driveBackups.length === 0 ? (
-                          <div className="text-center py-4 text-[10px] text-white/30 italic bg-black/20 rounded-lg border border-white/5">
-                            No DriveLogic backups found on Google Drive.
-                          </div>
-                        ) : (
-                          <div className="space-y-1 max-h-[140px] overflow-y-auto pr-1 settings-scrollbar">
-                            {driveBackups.map((file) => (
-                              <div key={file.id} className="flex items-center justify-between bg-black/30 p-2 rounded-lg border border-white/5 hover:border-white/10 transition-colors">
-                                <div className="flex-1 min-w-0 pr-2">
-                                  <p className="text-[10px] font-medium text-white/80 truncate" title={file.name}>
-                                    {file.name}
-                                  </p>
-                                  <p className="text-[8px] text-white/40 font-mono">
-                                    {file.size ? `${(parseInt(file.size)/1024).toFixed(1)} KB` : 'JSON'} • {new Date(file.createdTime).toLocaleDateString()}
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    onClick={() => restoreBackup(file.id, file.name)}
-                                    className="p-1.5 bg-car-success/10 hover:bg-car-success/20 text-car-success rounded-lg transition-colors"
-                                    title="Restore this backup"
-                                  >
-                                    <RotateCw size={10} />
-                                  </button>
-                                  <button
-                                    onClick={() => deleteBackup(file.id, file.name)}
-                                    className="p-1.5 bg-car-danger/10 hover:bg-car-danger/20 text-car-danger rounded-lg transition-colors"
-                                    title="Delete this backup"
-                                  >
-                                    <Trash2 size={10} />
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                {/* Google Drive Cloud Sync & File Manager */}
+                <GoogleDrivePanel
+                  googleAccessToken={googleAccessToken}
+                  driveAccount={driveAccount}
+                  isNonGoogleUser={Boolean((user as any)?.isDemo)}
+                  isLinkingDrive={isLinkingDrive}
+                  isLoadingFiles={isLoadingBackups}
+                  driveFiles={driveBackups}
+                  scopeMode={driveScopeMode}
+                  searchQuery={driveSearchQuery}
+                  statusMessage={backupStatusMsg}
+                  authError={driveAuthError}
+                  isInIframe={isInIframe}
+                  onScopeModeChange={(mode) => setDriveScopeMode(mode)}
+                  onSearchQueryChange={(q) => {
+                    setDriveSearchQuery(q);
+                    if (q === '' && googleAccessToken) {
+                      void loadDriveBackups(googleAccessToken, driveScopeMode, '');
+                    }
+                  }}
+                  onSearchSubmit={() => void loadDriveBackups(googleAccessToken || undefined, driveScopeMode, driveSearchQuery)}
+                  onLinkDrive={() => void linkGoogleDrive()}
+                  onLinkSeparateOAuth={() => void linkSeparateDriveOAuth()}
+                  onSwitchToGoogleLogin={() => void handleLogin()}
+                  onDisconnectDrive={() => void handleDisconnectDrive()}
+                  onBackupAllData={() => void backupAllData()}
+                  onUploadFile={(file) => void handleUploadLocalFileToDrive(file)}
+                  onRefreshFiles={() => void loadDriveBackups()}
+                  onRestoreBackup={(file) => restoreBackup(file)}
+                  onDownloadFile={(file) => void handleDownloadDriveFile(file)}
+                  onDeleteFile={(file) => deleteBackup(file)}
+                />
 
                 {/* Hands-Free Voice Commands Reference */}
                 <div className="space-y-3 bg-white/5 p-4 rounded-xl border border-white/10">
@@ -2180,13 +2441,7 @@ function AppContent({
                   </button>
                 </div>
                 <button
-                  onClick={() => {
-                    if (user && (user as any).isDemo) {
-                      setUser(null);
-                    } else {
-                      signOut(auth);
-                    }
-                  }}
+                  onClick={() => void handleSignOut()}
                   className="w-full py-2.5 bg-car-danger/20 border border-car-danger/30 text-car-danger rounded-xl font-bold text-xs hover:bg-car-danger/30 transition-all cursor-pointer"
                 >
                   SIGN OUT
@@ -2196,6 +2451,31 @@ function AppContent({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Explicit Confirmation Modal for Mutating / Destructive Google Drive Actions */}
+      <ConfirmActionModal
+        isOpen={!!pendingConfirm}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description || ''}
+        items={pendingConfirm?.items}
+        confirmLabel={pendingConfirm?.confirmLabel || 'Confirm'}
+        variant={pendingConfirm?.variant || 'danger'}
+        isProcessing={isConfirmProcessing}
+        onCancel={() => {
+          pendingConfirm?.onCancel?.();
+          setPendingConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingConfirm) return;
+          setIsConfirmProcessing(true);
+          try {
+            await pendingConfirm.onConfirm();
+          } finally {
+            setIsConfirmProcessing(false);
+            setPendingConfirm(null);
+          }
+        }}
+      />
 
       {/* Trip Summary Modal */}
       <TripSummaryModal

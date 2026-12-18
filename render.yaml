@@ -16,11 +16,23 @@ services:
         value: "3000"
       - key: APP_URL
         value: https://drivelogicai.ai.studio
+      - key: FIREBASE_PROJECT_ID
+        value: gen-lang-client-0717758853
+      - key: GOOGLE_CLOUD_PROJECT
+        value: gen-lang-client-0717758853
       - key: GEMINI_API_KEY
+        sync: false
+      - key: BACKUP_GEMINI__CHAT_KEY
         sync: false
       - key: GOOGLE_MAPS_PLATFORM_KEY
         sync: false
+      - key: VITE_GOOGLE_MAPS_API_KEY
+        sync: false
       - key: VITE_MAPS_API_KEY
+        sync: false
+      - key: VITE_API_BASE_URL
+        sync: false
+      - key: VITE_CLOUD_RUN_URL
         sync: false
       - key: google-site-verification
         sync: false

@@ -3,20 +3,6 @@
  * Synchronizes DriveLogic AI Backend with Web & Capacitor Android (.apk / .aab) Clients
  */
 
-export const API_BASE_URL: string = (() => {
-  const envUrl = import.meta.env.VITE_API_BASE_URL;
-  if (typeof window !== 'undefined') {
-    const isCapacitorNative =
-      Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
-      window.location.protocol === 'capacitor:' ||
-      (window.location.hostname === 'localhost' && window.location.port === '');
-    if (isCapacitorNative && envUrl) {
-      return envUrl.replace(/\/$/, '');
-    }
-  }
-  return '';
-})();
-
 export const PAYMENT_ENDPOINTS = {
   paypalCheckoutUrl:
     import.meta.env.VITE_PAYPAL_PAYMENT_URL ||
@@ -37,6 +23,37 @@ export const PAYMENT_ENDPOINTS = {
     import.meta.env.VITE_BTC_LIGHTNING_ADDRESS ||
     'drivelogicai@getalby.com',
 };
+
+export const API_BASE_URL: string = (() => {
+  const envUrl = import.meta.env.VITE_API_BASE_URL;
+  if (typeof window !== 'undefined') {
+    const isCapacitorNative =
+      Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
+      window.location.protocol === 'capacitor:' ||
+      (window.location.hostname === 'localhost' && window.location.port === '');
+    if (isCapacitorNative) {
+      return (envUrl || PAYMENT_ENDPOINTS.cloudRunServiceUrl).replace(/\/$/, '');
+    }
+  }
+  return envUrl ? envUrl.replace(/\/$/, '') : '';
+})();
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export function getLiveWebSocketUrl(path = '/live'): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  if (API_BASE_URL) {
+    return `${API_BASE_URL.replace(/^http/i, 'ws')}${normalized}`;
+  }
+  if (typeof window === 'undefined') {
+    return `ws://localhost:3000${normalized}`;
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}${normalized}`;
+}
 
 export interface BitcoinInvoiceRequest {
   planId: string;

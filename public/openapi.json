@@ -3,7 +3,7 @@
   "info": {
     "title": "DriveLogic AI Backend & Mobile Automation API",
     "version": "2.34.0",
-    "description": "OpenAPI 3.0 contract for DriveLogicAI_CHAT_V2 synchronizing Web, Cloud Run (northamerica-south1), and Capacitor Android (com.DriveLogicAI_chat) clients with Gemini 3.8 Live Eclipse Voice, OBD-II/IMU telemetry, Multi-Vehicle Fleet Management, and Multi-Rail Payments (Bitcoin BIP21/Lightning, PayPal, Square)."
+    "description": "OpenAPI 3.0 contract unifying DriveLogicAI, DriveLogicAI_CHAT, and DriveLogicAI_CHAT_V2 Web, Cloud Run (northamerica-south1), Firebase (gen-lang-client-0717758853), and Capacitor Android (com.DriveLogicAI_chat) clients with Gemini 4 Live Eclipse Voice, ELM327 BLE/IMU telemetry, Multi-Vehicle Fleet Management, and Multi-Rail Payments (Bitcoin BIP21/Lightning, PayPal, Square)."
   },
   "servers": [
     {

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Activity, History, AlertTriangle, ChevronRight, Clock, MapPin, ChevronDown, Download, FileSpreadsheet, FileCode, Smartphone, Zap, PlusCircle, ShieldAlert } from 'lucide-react';
+import { Activity, History, AlertTriangle, ChevronRight, Clock, MapPin, ChevronDown, Download, FileSpreadsheet, FileCode, Smartphone, Zap, PlusCircle, ShieldAlert, CloudUpload, Check, Loader2 } from 'lucide-react';
 import { DamagePoint, Trip, SensorPoint } from '../types';
 import { ResponsiveContainer, YAxis, XAxis, Tooltip, AreaChart, Area, ReferenceLine } from 'recharts';
 import { motion, AnimatePresence } from 'motion/react';
@@ -26,6 +26,7 @@ interface DamageLogTabProps {
   onRequestSensorPermission?: () => void;
   googleAccessToken?: string | null;
   onLinkDrive?: () => Promise<any> | void;
+  onSyncReportToDrive?: (filename: string, content: string) => Promise<boolean>;
 }
 
 export default function DamageLogTab({ 
@@ -39,9 +40,12 @@ export default function DamageLogTab({
   isLoaded, 
   onLogDamagePoint,
   onRequestSensorPermission,
+  googleAccessToken,
+  onSyncReportToDrive,
 }: DamageLogTabProps) {
   const [expandedTripId, setExpandedTripId] = useState<string | null>(null);
   const [selectedPlotTripId, setSelectedPlotTripId] = useState<string>(() => trips[0]?.id || 'live');
+  const [driveSyncStatus, setDriveSyncStatus] = useState<'idle' | 'saving' | 'success' | 'error'>('idle');
 
   const activePlotTrip: Trip | null = React.useMemo(() => {
     if (selectedPlotTripId === 'live' && isRecording && currentTrip) {
@@ -103,6 +107,27 @@ export default function DamageLogTab({
     URL.revokeObjectURL(url);
   };
 
+  const handleSyncReportToDrive = async () => {
+    if (!onSyncReportToDrive) return;
+    setDriveSyncStatus('saving');
+    try {
+      const data = {
+        timestamp: Date.now(),
+        currentScore: score,
+        liveHistory: history,
+        liveSensorHistory: sensorHistory,
+        trips,
+      };
+      const filename = `drivelogic_damage_report_${new Date().toISOString().slice(0, 10)}_${Date.now()}.json`;
+      const ok = await onSyncReportToDrive(filename, JSON.stringify(data, null, 2));
+      setDriveSyncStatus(ok ? 'success' : 'error');
+      setTimeout(() => setDriveSyncStatus('idle'), 3000);
+    } catch {
+      setDriveSyncStatus('error');
+      setTimeout(() => setDriveSyncStatus('idle'), 3000);
+    }
+  };
+
   const getScoreDetails = (s: number) => {
     if (s < 20) return { color: 'text-car-success', stroke: '#10b981', label: 'EXCELLENT', bg: 'bg-car-success/10', border: 'border-car-success/20' };
     if (s < 50) return { color: 'text-car-warning', stroke: '#f59e0b', label: 'FAIR', bg: 'bg-car-warning/10', border: 'border-car-warning/20' };
@@ -120,18 +145,51 @@ export default function DamageLogTab({
         <p className="text-[10px] text-white/40 font-mono mt-4">Credit: rawhide.enfusendev.com</p>
       </div>
 
-      <div className="flex items-center justify-between px-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-2">
         <h2 className="text-xl font-bold flex items-center gap-2">
           <Activity className="text-car-accent" size={24} />
           Damage & Vibration Plotter
         </h2>
-        <button
-          onClick={exportFullReport}
-          className="flex items-center gap-2 px-3 py-1.5 bg-car-accent/10 hover:bg-car-accent/20 text-car-accent rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all border border-car-accent/20 cursor-pointer"
-        >
-          <Download size={14} />
-          Export Data
-        </button>
+        <div className="flex items-center gap-2">
+          {onSyncReportToDrive && (
+            <button
+              type="button"
+              onClick={() => void handleSyncReportToDrive()}
+              disabled={driveSyncStatus === 'saving'}
+              className={cn(
+                "flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all border cursor-pointer",
+                driveSyncStatus === 'success'
+                  ? "bg-car-success/20 text-car-success border-car-success/30"
+                  : driveSyncStatus === 'error'
+                  ? "bg-car-danger/20 text-car-danger border-car-danger/30"
+                  : "bg-car-cyan/10 hover:bg-car-cyan/20 text-car-cyan border-car-cyan/25"
+              )}
+              title={googleAccessToken ? "Sync damage logs to Google Drive" : "Authorize Google Drive to sync logs"}
+            >
+              {driveSyncStatus === 'saving' ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : driveSyncStatus === 'success' ? (
+                <Check size={13} />
+              ) : (
+                <CloudUpload size={13} />
+              )}
+              {driveSyncStatus === 'saving'
+                ? 'Syncing...'
+                : driveSyncStatus === 'success'
+                ? 'Synced'
+                : googleAccessToken
+                ? 'Drive Sync'
+                : 'Connect Drive'}
+            </button>
+          )}
+          <button
+            onClick={exportFullReport}
+            className="flex items-center gap-2 px-3 py-1.5 bg-car-accent/10 hover:bg-car-accent/20 text-car-accent rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all border border-car-accent/20 cursor-pointer"
+          >
+            <Download size={14} />
+            Export Data
+          </button>
+        </div>
       </div>
 
       {/* Live Damage Score & Real-Time Vibration Waveforms (Primary Gauge) */}

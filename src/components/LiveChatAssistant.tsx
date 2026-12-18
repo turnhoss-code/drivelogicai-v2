@@ -33,7 +33,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
-import { pcmToBase64, playAudioChunk, resetAudioPlayback, speakWithEclipseTTS, getPlaybackGeneration, isAudioPlaying } from '../lib/audioUtils';
+import { pcmToBase64, playAudioChunk, resetAudioPlayback, speakWithEclipseTTS, getPlaybackGeneration, isAudioPlaying, resampleTo16kHz } from '../lib/audioUtils';
+import { apiUrl, getLiveWebSocketUrl } from '../services/apiClient';
 import { 
   subscribeToChatHistory, 
   savePersistentMessage, 
@@ -214,6 +215,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   const lastScannedDestinationRef = useRef<string>('');
   const receivedAudioThisTurnRef = useRef<boolean>(false);
   const currentAiSpeechTextRef = useRef<string>('');
+  const currentUserSpeechTextRef = useRef<string>('');
+  const lastSavedUserTextRef = useRef<string>('');
+  const lastSavedAiTextRef = useRef<string>('');
+  const voiceVolumeRef = useRef<'low' | 'medium' | 'high' | 'mute'>(voiceVolume);
   const isAiSpeakingRef = useRef<boolean>(false);
   const speechEndCooldownUntilRef = useRef<number>(0);
   const lastVoiceActivityTimeRef = useRef<number>(Date.now());
@@ -245,6 +250,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   useEffect(() => {
     proactiveAlertsEnabledRef.current = proactiveAlertsEnabled;
   }, [proactiveAlertsEnabled]);
+
+  useEffect(() => {
+    voiceVolumeRef.current = voiceVolume;
+  }, [voiceVolume]);
 
   useEffect(() => {
     postCommandActionsRef.current = postCommandActions;
@@ -432,7 +441,11 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     const currentIndex = sequence.indexOf(voiceVolume);
     const next = sequence[(currentIndex + 1) % sequence.length];
     setVoiceVolume(next);
+    voiceVolumeRef.current = next;
     localStorage.setItem('ztcd_gemini_voice_volume', next);
+    if (outputAudioCtxRef.current?.state === 'suspended' && next !== 'mute') {
+      outputAudioCtxRef.current.resume().catch(() => {});
+    }
     if (outputGainRef.current) {
       outputGainRef.current.gain.value = getGainValue(next);
     }
@@ -600,9 +613,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       setActiveSpeechState('connecting');
       ensureOutputAudio();
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/live`;
-      
+      const wsUrl = getLiveWebSocketUrl('/live');
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -706,16 +717,17 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
           // AI text subtitles transcription streaming (standard full response verbosity)
           if (msg.text) {
+            if (currentUserSpeechTextRef.current && currentUserSpeechTextRef.current !== lastSavedUserTextRef.current) {
+              lastSavedUserTextRef.current = currentUserSpeechTextRef.current;
+              void savePersistentMessage({ sender: 'user', text: currentUserSpeechTextRef.current }, userRef.current?.uid, 'live');
+              currentUserSpeechTextRef.current = '';
+            }
             currentAiSpeechTextRef.current += msg.text;
             const formattedText = formatDisplayText(currentAiSpeechTextRef.current);
             setActiveSpeechState('speaking');
             setLiveTranscript(prev => {
               const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
               const last = cleanedPrev[cleanedPrev.length - 1];
-              if (last && last.sender === 'user') {
-                void savePersistentMessage({ sender: 'user', text: last.text }, userRef.current?.uid, 'live');
-              }
-
               if (last && last.sender === 'ai') {
                 return [...cleanedPrev.slice(0, -1), { ...last, text: formattedText, sources: msg.sources || last.sources }].slice(-20);
               } else {
@@ -737,6 +749,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
           // User speech transcription streaming (native Gemini Live inputAudioTranscription)
           if (msg.userText) {
+            currentUserSpeechTextRef.current = String(msg.userText).trim();
             setActiveSpeechState('listening');
             setLiveTranscript(prev => {
               const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
@@ -751,7 +764,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           }
 
           // Async server TTS fallback trigger (only if server-side Eclipse audio was unavailable)
-          if (msg.audioFallback && msg.text && voiceVolume !== 'mute') {
+          if (msg.audioFallback && msg.text && voiceVolumeRef.current !== 'mute' && !receivedAudioThisTurnRef.current) {
+            receivedAudioThisTurnRef.current = true;
             isAiSpeakingRef.current = true;
             setActiveSpeechState('speaking');
             ensureOutputAudio();
@@ -779,8 +793,18 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             currentAiSpeechTextRef.current = '';
             receivedAudioThisTurnRef.current = false;
 
-            // If no native audio chunks arrived and server isn't already streaming async TTS, synthesize asynchronously via Eclipse TTS
-            if (!hadAudio && !serverAudioAsync && hasText && voiceVolume !== 'mute') {
+            if (currentUserSpeechTextRef.current && currentUserSpeechTextRef.current !== lastSavedUserTextRef.current) {
+              lastSavedUserTextRef.current = currentUserSpeechTextRef.current;
+              void savePersistentMessage({ sender: 'user', text: currentUserSpeechTextRef.current }, userRef.current?.uid, 'live');
+              currentUserSpeechTextRef.current = '';
+            }
+            if (hasText && spokenSoFar && spokenSoFar !== lastSavedAiTextRef.current) {
+              lastSavedAiTextRef.current = spokenSoFar;
+              void savePersistentMessage({ sender: 'ai', text: spokenSoFar }, userRef.current?.uid, 'live');
+            }
+
+            // If no native audio chunks arrived and server isn't already streaming async TTS, synthesize verbally
+            if (!hadAudio && !serverAudioAsync && hasText && voiceVolumeRef.current !== 'mute') {
               isAiSpeakingRef.current = true;
               setActiveSpeechState('speaking');
               ensureOutputAudio();
@@ -800,14 +824,6 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               isAiSpeakingRef.current = false;
               setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
             }
-
-            setLiveTranscript(prev => {
-              const last = prev[prev.length - 1];
-              if (last && last.text.trim() && (last.sender === 'user' || last.sender === 'ai')) {
-                void savePersistentMessage({ sender: last.sender, text: last.text }, userRef.current?.uid, 'live');
-              }
-              return prev;
-            });
           }
 
           // Live API tool calls execution across all 13 DriveLogic features
@@ -845,9 +861,17 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
+        wsRef.current = null;
         liveSessionReadyRef.current = false;
         setIsLive(false);
         setActiveSpeechState('idle');
+        if (isMicActiveRef.current) {
+          setTimeout(() => {
+            if (isMicActiveRef.current && !wsRef.current) {
+              void connectLiveSession();
+            }
+          }, 2000);
+        }
       };
 
     } catch (err: any) {
@@ -855,7 +879,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       setIsLive(false);
       setActiveSpeechState('idle');
     }
-  }, [voiceVolume, executeToolCall]);
+  }, [executeToolCall, makeMsgId]);
 
   // Helper to match "Hey, Drive Logic" with any punctuation, spacing, or phonetic transcription variants
   const parseWakeWordInput = useCallback((rawInput: string, requirePrefix = false): { matched: boolean; afterWake: string } => {
@@ -919,7 +943,15 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       ]);
       streamRef.current = stream;
 
-      const inputAudioCtx = new AudioContext({ sampleRate: 16000 });
+      let inputAudioCtx: AudioContext;
+      try {
+        inputAudioCtx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        inputAudioCtx = new AudioContext();
+      }
+      if (inputAudioCtx.state === 'suspended') {
+        await inputAudioCtx.resume().catch(() => {});
+      }
       inputAudioCtxRef.current = inputAudioCtx;
 
       const inputAnalyser = inputAudioCtx.createAnalyser();
@@ -929,8 +961,9 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       const source = inputAudioCtx.createMediaStreamSource(stream);
       source.connect(inputAnalyser);
 
-      // 512-sample buffer @ 16kHz = 32ms low-latency capture frames (640-1024 bytes per frame)
-      const processor = inputAudioCtx.createScriptProcessor(512, 1, 1);
+      // Low-latency capture frames resampled cleanly to 16kHz PCM for Android/Desktop microphones
+      const bufferSize = inputAudioCtx.sampleRate > 24000 ? 1024 : 512;
+      const processor = inputAudioCtx.createScriptProcessor(bufferSize, 1, 1);
       processorRef.current = processor;
       source.connect(processor);
       // Route ScriptProcessor through a 0-gain mute node so mic loopback static can NEVER bleed to speakers
@@ -954,17 +987,20 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
         if (rms > 0.012) {
           lastVoiceActivityTimeRef.current = Date.now();
-        } else if (Date.now() - lastVoiceActivityTimeRef.current > 300) {
+        } else if (Date.now() - lastVoiceActivityTimeRef.current > 350) {
           // Silence gate: suppress ambient noise and prevent false turn triggers
           return;
         }
 
-        // Stream raw 16kHz PCM directly to gemini-3.8-live whenever WebSocket is open
+        // Stream raw 16kHz PCM directly to Gemini Live whenever WebSocket is open
         if (
           wsRef.current &&
           wsRef.current.readyState === WebSocket.OPEN
         ) {
-          const base64 = pcmToBase64(channelData);
+          const pcm16k = inputAudioCtx.sampleRate === 16000
+            ? channelData
+            : resampleTo16kHz(channelData, inputAudioCtx.sampleRate);
+          const base64 = pcmToBase64(pcm16k);
           wsRef.current.send(JSON.stringify({ audio: base64 }));
         }
       };
@@ -1182,7 +1218,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         if (storedKey && storedKey.trim()) customApiKey = storedKey.trim();
       } catch {}
 
-      const res = await fetch('/api/v1/startup-greeting', {
+      const res = await fetch(apiUrl('/api/v1/startup-greeting'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1308,7 +1344,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       const payload = JSON.stringify({
         text: trimmed,
         useSearch,
-        includeAudio: false,
+        includeAudio: voiceVolumeRef.current !== 'mute',
         contextData: {
           speed: speedRef.current,
           rpm: rpmRef.current,
@@ -1329,7 +1365,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
       const fetchCmdJson = async (): Promise<any | null> => {
         for (let attempt = 0; attempt < 2; attempt++) {
-          const response = await fetch('/api/v1/cmd', {
+          const response = await fetch(apiUrl('/api/v1/cmd'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: payload,
@@ -1723,7 +1759,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           headers['x-gemini-api-key'] = customKey.trim();
         }
 
-        const res = await fetch('/api/v1/proactive-radar', {
+        const res = await fetch(apiUrl('/api/v1/proactive-radar'), {
           method: 'POST',
           headers,
           body: JSON.stringify({

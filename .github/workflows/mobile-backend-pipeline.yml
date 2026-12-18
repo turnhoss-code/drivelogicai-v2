@@ -5,6 +5,12 @@ on:
     branches: [ main, staging ]
   workflow_dispatch:
 
+env:
+  NODE_VERSION: '22'
+  JAVA_VERSION: '21'
+  FIREBASE_PROJECT_ID: 'gen-lang-client-0717758853'
+  CLOUD_RUN_URL: 'https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app'
+
 jobs:
   build-and-sync:
     runs-on: ubuntu-latest
@@ -15,22 +21,46 @@ jobs:
       - name: Setup Node.js Environment
         uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install Dependencies & Build Web Assets
+      - name: Install Dependencies & Lint Web App
         run: |
           npm ci
-          npm run build
+          npm run lint
+
+      - name: Build Unified Web & Backend Assets
+        env:
+          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          VITE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || env.CLOUD_RUN_URL }}
+          VITE_CLOUD_RUN_URL: ${{ vars.VITE_CLOUD_RUN_URL || env.CLOUD_RUN_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BACKUP_GEMINI__CHAT_KEY: ${{ secrets.BACKUP_GEMINI__CHAT_KEY }}
+          FIREBASE_PROJECT_ID: ${{ env.FIREBASE_PROJECT_ID }}
+        run: npm run build
 
       - name: Sync Capacitor Android Project
         run: npx cap sync android
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
-          java-version: '17'
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: 'gradle'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Decode Release Keystore (if configured)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/release-key.jks
+          fi
 
       - name: Grant Execute Permission for Gradle Wrapper
         run: chmod +x android/gradlew
@@ -43,21 +73,27 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cd android
-          ./gradlew assembleRelease
-          ./gradlew bundleRelease
+          if [ -s "app/release-key.jks" ] && [ -n "$KEY_STORE_PASSWORD" ]; then
+            ./gradlew assembleRelease bundleRelease \
+              -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release-key.jks" \
+              -Pandroid.injected.signing.store.password="$KEY_STORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+              --no-daemon
+          else
+            ./gradlew assembleRelease bundleRelease --no-daemon
+          fi
 
       - name: Upload APK & AAB Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: drivelogic-build-artifacts
           path: |
-            android/app/build/outputs/apk/release/
-            android/app/build/outputs/bundle/release/
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/bundle/release/*.aab
 
       - name: Deploy AAB to Google Play Store Internal Testing
-        if: github.ref == 'refs/heads/main' && env.PLAY_SERVICE_ACCOUNT_JSON != ''
-        env:
-          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        if: github.ref == 'refs/heads/main' && secrets.PLAY_SERVICE_ACCOUNT_JSON != ''
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}

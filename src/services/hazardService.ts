@@ -1,4 +1,5 @@
 import { RoadHazard, TrafficHazardsResponse, RoadHazardType } from '../types';
+import { apiUrl } from './apiClient';
 
 export interface FetchHazardsOptions {
   location?: string;
@@ -14,9 +15,9 @@ export interface FetchHazardsOptions {
   forceRefresh?: boolean;
 }
 
-let cachedHazards: TrafficHazardsResponse | null = null;
-let lastFetchTime = 0;
-const CACHE_TTL_MS = 45000; // 45s cache
+const hazardCache = new Map<string, { data: TrafficHazardsResponse; timestamp: number }>();
+const inFlightHazardRequests = new Map<string, Promise<TrafficHazardsResponse>>();
+const CACHE_TTL_MS = 90000; // 90s cache to minimize redundant data calls
 
 export async function fetchLiveTrafficHazards(options: FetchHazardsOptions = {}): Promise<TrafficHazardsResponse> {
   const {
@@ -34,14 +35,15 @@ export async function fetchLiveTrafficHazards(options: FetchHazardsOptions = {})
   } = options;
 
   const now = Date.now();
-  if (
-    !forceRefresh &&
-    !includeAudio &&
-    cachedHazards &&
-    now - lastFetchTime < CACHE_TTL_MS &&
-    cachedHazards.location.toLowerCase() === location.toLowerCase()
-  ) {
-    return cachedHazards;
+  const cacheKey = `${location.toLowerCase().trim()}_${String(corridor || '').toLowerCase().trim()}_${lat.toFixed(2)},${lng.toFixed(2)}`;
+  const cachedEntry = hazardCache.get(cacheKey);
+  if (!forceRefresh && !includeAudio && cachedEntry && now - cachedEntry.timestamp < CACHE_TTL_MS) {
+    return cachedEntry.data;
+  }
+
+  const inflight = !forceRefresh && !includeAudio ? inFlightHazardRequests.get(cacheKey) : undefined;
+  if (inflight) {
+    return inflight;
   }
 
   const customKey = localStorage.getItem('ztcd_gemini_api_key');
@@ -52,37 +54,47 @@ export async function fetchLiveTrafficHazards(options: FetchHazardsOptions = {})
     headers['x-gemini-api-key'] = customKey.trim();
   }
 
-  try {
-    const res = await fetch('/api/v1/traffic-hazards', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        location,
-        corridor,
-        alertType,
-        lat,
-        lng,
-        priorTripsSummary,
-        harshEventsSummary,
-        priorChatsSummary,
-        telemetry,
-        includeAudio,
-      }),
-      signal: AbortSignal.timeout(3500),
-    });
+  const requestPromise = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/v1/traffic-hazards'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          location,
+          corridor,
+          alertType,
+          lat,
+          lng,
+          priorTripsSummary,
+          harshEventsSummary,
+          priorChatsSummary,
+          telemetry,
+          includeAudio,
+        }),
+        signal: AbortSignal.timeout(4500),
+      });
 
-    if (!res.ok) {
-      throw new Error(`Traffic hazards service returned ${res.status}`);
+      if (!res.ok) {
+        throw new Error(`Traffic hazards service returned ${res.status}`);
+      }
+
+      const data: TrafficHazardsResponse = await res.json();
+      hazardCache.set(cacheKey, { data, timestamp: Date.now() });
+      return data;
+    } catch (err) {
+      console.warn('[HazardService] Falling back to multi-source 911/Crime Radar/Waze feed:', err);
+      const fallback = getOfflineNYHazards(location, lat, lng);
+      hazardCache.set(cacheKey, { data: fallback, timestamp: Date.now() });
+      return fallback;
+    } finally {
+      inFlightHazardRequests.delete(cacheKey);
     }
+  })();
 
-    const data: TrafficHazardsResponse = await res.json();
-    cachedHazards = data;
-    lastFetchTime = now;
-    return data;
-  } catch (err) {
-    console.warn('[HazardService] Falling back to multi-source 911/Crime Radar/Waze feed:', err);
-    return getOfflineNYHazards(location, lat, lng);
+  if (!includeAudio) {
+    inFlightHazardRequests.set(cacheKey, requestPromise);
   }
+  return requestPromise;
 }
 
 export function getOfflineNYHazards(location: string = 'Binghamton, NY', baseLat: number = 42.0987, baseLng: number = -75.9180): TrafficHazardsResponse {

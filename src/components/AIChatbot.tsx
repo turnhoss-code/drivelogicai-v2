@@ -5,6 +5,7 @@ import { cn } from '../lib/utils';
 import Markdown from 'react-markdown';
 import { speakWithEclipseTTS, resetAudioPlayback } from '../lib/audioUtils';
 import { subscribeToChatHistory, savePersistentMessage } from '../lib/chatMemory';
+import { apiUrl } from '../services/apiClient';
 
 export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClose: () => void, userId?: string }) {
   const defaultMessage = {
@@ -97,7 +98,7 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
     void savePersistentMessage({ sender: 'user', text: userMessage }, userId, 'chatbot');
 
     try {
-      const response = await fetch('/api/gemini/chat', {
+      const response = await fetch(apiUrl('/api/gemini/chat'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

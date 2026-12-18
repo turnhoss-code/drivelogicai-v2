@@ -1,3 +1,22 @@
+import { apiUrl } from '../services/apiClient';
+
+export function resampleTo16kHz(input: Float32Array, inputSampleRate: number): Float32Array {
+  if (!inputSampleRate || inputSampleRate === 16000 || input.length === 0) {
+    return input;
+  }
+  const ratio = inputSampleRate / 16000;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
+  const output = new Float32Array(newLength);
+  for (let i = 0; i < newLength; i++) {
+    const srcIdx = i * ratio;
+    const low = Math.floor(srcIdx);
+    const high = Math.min(input.length - 1, low + 1);
+    const frac = srcIdx - low;
+    output[i] = input[low] * (1 - frac) + input[high] * frac;
+  }
+  return output;
+}
+
 export function pcmToBase64(pcmData: Float32Array): string {
   const buffer = new ArrayBuffer(pcmData.length * 2);
   const view = new DataView(buffer);
@@ -420,7 +439,7 @@ export async function speakWithEclipseTTS(
       // ignore
     }
 
-    const res = await fetch('/api/gemini/tts', {
+    const res = await fetch(apiUrl('/api/gemini/tts'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -461,9 +480,55 @@ export async function speakWithEclipseTTS(
     activeTtsControllers.delete(controller);
   }
 
-  // Never fall back to generic robot voices
+  // Last-resort hands-free verbal fallback so drivers never receive silent text-only replies
+  if (myGen === playbackGeneration && speakVerbalFallback(cleanText, onEnd, myGen)) {
+    return true;
+  }
+
   if (myGen === playbackGeneration) {
     onEnd?.();
   }
   return false;
+}
+
+export function speakVerbalFallback(
+  text: string,
+  onEnd?: () => void,
+  expectedGeneration?: number
+): boolean {
+  const myGen = expectedGeneration ?? playbackGeneration;
+  if (myGen !== playbackGeneration || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return false;
+  }
+  const cleanText = String(text || '')
+    .replace(/---[\s\S]*$/g, '')
+    .replace(/[*#_`~]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim()
+    .slice(0, 800);
+  if (!cleanText) return false;
+
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.rate = 1.02;
+    utterance.pitch = 1.04;
+    const voices = window.speechSynthesis.getVoices();
+    const preferred =
+      voices.find(v => /en[-_](US|GB)/i.test(v.lang) && /Samantha|Google US English|Aria|Jenny|Zira|Natural|Female/i.test(v.name)) ||
+      voices.find(v => /^en/i.test(v.lang));
+    if (preferred) {
+      utterance.voice = preferred;
+    }
+    utterance.onend = () => {
+      if (myGen === playbackGeneration) onEnd?.();
+    };
+    utterance.onerror = () => {
+      if (myGen === playbackGeneration) onEnd?.();
+    };
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch {
+    return false;
+  }
 }

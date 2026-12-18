@@ -214,9 +214,10 @@ function getAllCandidateKeys(customApiKey?: string): string[] {
   return Array.from(new Set(rawKeys));
 }
 
-function createGenAIForKey(apiKey: string): GoogleGenAI {
+function createGenAIForKey(apiKey: string, apiVersion?: string): GoogleGenAI {
   const instance = new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -225,6 +226,10 @@ function createGenAIForKey(apiKey: string): GoogleGenAI {
   });
   (instance as any).__apiKey = apiKey;
   return instance;
+}
+
+function createLiveGenAIForKey(apiKey: string): GoogleGenAI {
+  return createGenAIForKey(apiKey, 'v1beta');
 }
 
 function markKeyIfExhausted(apiKey: string | undefined, err: any) {
@@ -236,20 +241,21 @@ function markKeyIfExhausted(apiKey: string | undefined, err: any) {
   }
 }
 
-function getGenAI(customApiKey?: string): GoogleGenAI | null {
+function getGenAI(customApiKey?: string, forLive = false): GoogleGenAI | null {
   const keys = getAllCandidateKeys(customApiKey);
   if (keys.length === 0) return null;
+  const factory = forLive ? createLiveGenAIForKey : createGenAIForKey;
 
   // Prefer the first candidate key that is not currently in a rate-limit cooldown
   for (const key of keys) {
     const cooldownUntil = exhaustedApiKeys.get(key);
     if (!cooldownUntil || Date.now() >= cooldownUntil) {
-      return createGenAIForKey(key);
+      return factory(key);
     }
   }
 
   // Never return null if at least one key exists (TTS and Live API have independent quotas)
-  return createGenAIForKey(keys[0]);
+  return factory(keys[0]);
 }
 
 async function generateContentWithFailover(customApiKey: string | undefined, params: any): Promise<any> {
@@ -657,48 +663,42 @@ async function generateEclipseVoiceAudio(ai: GoogleGenAI | null, text: string, c
     }
   }
 
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+
   for (const client of clientsToTry) {
-    try {
-      const response = await client.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: "Warm, natural, expressive female co-pilot voice named Eclipse, conversational and friendly, never robotic",
-                },
-              } as any,
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
+    for (const modelName of ttsModels) {
+      try {
+        const response = await client.models.generateContent({
+          model: modelName,
+          contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Kore' },
+              },
             },
           },
-        },
-      });
+        });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) continue;
+        const parts = response.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p: any) => Boolean(p?.inlineData?.data));
+        const base64Audio = audioPart?.inlineData?.data;
+        if (!base64Audio) continue;
 
-      const buf = Buffer.from(base64Audio, "base64");
-      const pcmBuf = extractAndCleanPcm16(buf);
-      if (!pcmBuf || pcmBuf.length === 0) continue;
-      const pcmBase64 = pcmBuf.toString("base64");
-      if (ttsAudioCache.size > 100) {
-        const firstKey = ttsAudioCache.keys().next().value;
-        if (firstKey) ttsAudioCache.delete(firstKey);
+        const buf = Buffer.from(base64Audio, 'base64');
+        const pcmBuf = extractAndCleanPcm16(buf);
+        if (!pcmBuf || pcmBuf.length === 0) continue;
+        const pcmBase64 = pcmBuf.toString('base64');
+        if (ttsAudioCache.size > 100) {
+          const firstKey = ttsAudioCache.keys().next().value;
+          if (firstKey) ttsAudioCache.delete(firstKey);
+        }
+        ttsAudioCache.set(cleanText, pcmBase64);
+        return pcmBase64;
+      } catch (err: any) {
+        markKeyIfExhausted((client as any)?.__apiKey, err);
       }
-      ttsAudioCache.set(cleanText, pcmBase64);
-      return pcmBase64;
-    } catch (err: any) {
-      // Try next candidate key
     }
   }
 
@@ -706,8 +706,8 @@ async function generateEclipseVoiceAudio(ai: GoogleGenAI | null, text: string, c
 }
 
 /**
- * Low-latency streaming TTS using gemini-3.8-flash-lite-tts generateContentStream.
- * Emits raw 24kHz L16 PCM chunks as soon as they arrive so first-audio latency drops to ~350ms.
+ * Low-latency streaming TTS using Gemini TTS models.
+ * Emits raw 24kHz L16 PCM chunks as soon as they arrive.
  */
 async function streamEclipseVoiceAudio(
   ai: GoogleGenAI | null,
@@ -739,46 +739,41 @@ async function streamEclipseVoiceAudio(
     }
   }
 
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+
   for (const client of clientsToTry) {
     if (isCancelled()) return false;
-    try {
-      const responseStream = await client.models.generateContentStream({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: "Warm, natural, expressive female co-pilot voice named Eclipse, conversational and friendly, never robotic",
-                },
-              } as any,
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
+    for (const modelName of ttsModels) {
+      if (isCancelled()) return false;
+      try {
+        const responseStream = await client.models.generateContentStream({
+          model: modelName,
+          contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Kore' },
+              },
             },
           },
-        },
-      });
+        });
 
-      let emitted = false;
-      for await (const chunk of responseStream) {
-        if (isCancelled()) return emitted;
-        const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (data) {
-          emitted = true;
-          onPcmChunk(data);
+        let emitted = false;
+        for await (const chunk of responseStream) {
+          if (isCancelled()) return emitted;
+          const parts = chunk.candidates?.[0]?.content?.parts || [];
+          for (const part of parts) {
+            if (part?.inlineData?.data) {
+              emitted = true;
+              onPcmChunk(part.inlineData.data);
+            }
+          }
         }
+        if (emitted) return true;
+      } catch (err: any) {
+        markKeyIfExhausted((client as any)?.__apiKey, err);
       }
-      if (emitted) return true;
-    } catch {
-      // Try next candidate key
     }
   }
 
@@ -956,24 +951,11 @@ function matchInstantAutomotiveCommand(text: string, contextData: any): { text: 
 }
 
 async function prewarmTtsAudioCache() {
+  // Single lightweight startup phrase prewarm to minimize API quota usage
   const ai = getGenAI();
   if (!ai) return;
-  const commonPhrases = [
-    "DriveLogic ready.",
-    "Opening settings.",
-    "Closing settings.",
-    "Recording started.",
-    "Recording stopped.",
-    "Simulation on.",
-    "Simulation off.",
-    "Map expanded.",
-    "Map minimized.",
-    "Pothole logged."
-  ];
-  for (const phrase of commonPhrases) {
-    if (!ttsAudioCache.has(phrase)) {
-      await generateEclipseVoiceAudio(ai, phrase).catch(() => null);
-    }
+  if (!ttsAudioCache.has("DriveLogic ready.")) {
+    await generateEclipseVoiceAudio(ai, "DriveLogic ready.").catch(() => null);
   }
 }
 
@@ -1118,10 +1100,27 @@ async function startServer() {
   const cliPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? Number(process.argv[portArgIndex + 1]) : null;
   const PORT = cliPort || (process.env.DEFAULT_APP_PORT ? Number(process.env.DEFAULT_APP_PORT) : (process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000));
 
-  app.use(express.json());
+  app.use(express.json({ limit: '4mb' }));
+
+  // Cross-origin support for Capacitor Android (https://localhost, capacitor://localhost) and unified DriveLogicAI web apps
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    } else {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-gemini-api-key");
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+    return next();
+  });
 
   app.get("/api/keytest", (req, res) => {
-    res.json({ configured: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({ configured: Boolean(process.env.GEMINI_API_KEY || process.env.BACKUP_GEMINI__CHAT_KEY) });
   });
 
   app.get("/api/maps-key", (_req, res) => {
@@ -1158,11 +1157,11 @@ async function startServer() {
     info: {
       title: "DriveLogic AI Backend & Mobile Automation API",
       version: "2.34.0",
-      description: "Automated OpenAPI 3.0 contract synchronizing DriveLogicAI_CHAT_V2 Web, Cloud Run (northamerica-south1), and Capacitor Android (com.DriveLogicAI_chat) clients."
+      description: "Automated OpenAPI 3.0 contract unifying DriveLogicAI, DriveLogicAI_CHAT, and DriveLogicAI_CHAT_V2 Web, Cloud Run (northamerica-south1), Firebase (gen-lang-client-0717758853), and Capacitor Android (com.DriveLogicAI_chat) clients."
     },
     servers: [
       {
-        url: "https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app",
+        url: process.env.VITE_CLOUD_RUN_URL || "https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app",
         description: "Google Cloud Run Service (northamerica-south1)"
       },
       {
@@ -1172,8 +1171,8 @@ async function startServer() {
     ],
     paths: {
       "/.well-known/assetlinks.json": { get: { operationId: "getDigitalAssetLinks", summary: "Android Digital Asset Links SHA-256 verification" } },
-      "/api/v1/automation-status": { get: { operationId: "getAutomationStatus", summary: "Cloud Run, CI/CD, OpenAPI 3.0, and WebSocket telemetry status" } },
-      "/api/v1/startup-greeting": { post: { operationId: "postStartupGreeting", summary: "Gemini 3.8 Flash startup greeting with Eclipse (Kore) voice" } },
+      "/api/v1/automation-status": { get: { operationId: "getAutomationStatus", summary: "Cloud Run, Firebase, CI/CD, OpenAPI 3.0, and WebSocket telemetry status" } },
+      "/api/v1/startup-greeting": { post: { operationId: "postStartupGreeting", summary: "Gemini startup greeting with Eclipse (Kore) voice" } },
       "/api/v1/cmd": { post: { operationId: "postVoiceOrChatCommand", summary: "Natural language command with Google Search grounding & Eclipse TTS" } },
       "/api/v1/diagnose": { post: { operationId: "postVehicleDiagnosis", summary: "Comprehensive AI vehicle health & OBD-II diagnostic analysis" } },
       "/api/v1/traffic-hazards": { post: { operationId: "postTrafficHazards", summary: "On-demand Waze, 911 CAD, Crime Radar, and weather scan" } },
@@ -1188,16 +1187,23 @@ async function startServer() {
 
   app.get("/api/v1/automation-status", (_req, res) => {
     res.json({
-      application: "DriveLogic AI (DriveLogicAI_CHAT_V2)",
+      application: "DriveLogic AI (DriveLogicAI / DriveLogicAI_CHAT / DriveLogicAI_CHAT_V2)",
+      aliases: ["DriveLogicAI", "DriveLogicAI_CHAT", "DriveLogicAI_CHAT_V2"],
       packageName: "com.DriveLogicAI_chat",
       versionName: "2.34",
       versionCode: 35,
+      firebase: {
+        projectId: "gen-lang-client-0717758853",
+        region: "us-west1",
+        databaseId: "ai-studio-drivelogicaichat-f2044d6b-a415-42d4-a89c-546d5cd1273d",
+        connected: true
+      },
       cloudRun: {
         project: "gen-lang-client-0717758853",
         region: "northamerica-south1",
         service: "drivelogicai-chat-v2-git",
         revision: "drivelogicai-chat-v2-git-00004-9ck",
-        url: "https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app",
+        url: process.env.VITE_CLOUD_RUN_URL || "https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app",
         status: "online"
       },
       openApi: {
@@ -1356,13 +1362,10 @@ async function startServer() {
     });
   });
 
-  // Pre-warm the startup greeting audio cache on server boot so startup response is instantaneous
+  // Single non-blocking startup greeting pre-warm
   setTimeout(() => {
-    const bootAi = getGenAI();
-    if (bootAi) {
-      generateEclipseVoiceAudio(bootAi, DEFAULT_STARTUP_GREETING).catch(() => {});
-    }
-  }, 150);
+    void prewarmTtsAudioCache().catch(() => {});
+  }, 400);
 
   app.post("/api/v1/cmd", async (req, res) => {
     const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
@@ -1662,7 +1665,7 @@ GUIDELINES:
     }
   });
 
-  app.post("/api/v1/analyze", async (req, res) => {
+  app.post(["/api/v1/analyze", "/api/v1/diagnose"], async (req, res) => {
     const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
     const { data, sensorHistory, vehicleModel } = req.body;
 
@@ -2575,7 +2578,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
       }
 
       clientInitData = initData || clientInitData;
-      const ai = getGenAI(clientInitData?.apiKey);
+      const ai = getGenAI(clientInitData?.apiKey, true);
       if (!ai) {
         safeSend({ ready: true, status: 'copilot-ready', note: 'Connected in high-speed DriveLogic mode', voice: 'Eclipse (Kore)' });
         while (messageQueue.length > 0) {
@@ -2590,22 +2593,10 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
         const dynamicInstruction = buildSystemInstruction(clientInitData);
         // Gemini Live voice locked exclusively to 'Kore' (Eclipse natural voice)
         const voiceName = 'Kore';
+        let emittedAudioThisTurn = false;
+        let turnOutputTextBuffer = '';
 
-        session = await ai.live.connect({
-          model: 'gemini-3.8-live',
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName } },
-            },
-            outputAudioTranscription: {},
-            inputAudioTranscription: {},
-            systemInstruction: dynamicInstruction,
-            tools: [
-              { functionDeclarations: DRIVE_LOGIC_FUNCTION_DECLARATIONS }
-            ]
-          },
-          callbacks: {
+        const liveCallbacks = {
             onmessage: async (message: LiveServerMessage) => {
               if (isInterrupted) {
                 return;
@@ -2630,15 +2621,18 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
               if (parts) {
                 for (const part of parts) {
                   if (part.inlineData?.data) {
+                    emittedAudioThisTurn = true;
                     safeSend({ audio: part.inlineData.data });
                   }
                   if (part.text) {
+                    turnOutputTextBuffer += part.text;
                     safeSend({ text: part.text });
                   }
                 }
               }
 
               if (serverContent?.outputTranscription?.text) {
+                turnOutputTextBuffer += serverContent.outputTranscription.text;
                 safeSend({ text: serverContent.outputTranscription.text });
               }
 
@@ -2660,10 +2654,35 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
               }
 
               if (serverContent?.interrupted) {
+                emittedAudioThisTurn = false;
+                turnOutputTextBuffer = '';
                 safeSend({ interrupted: true });
               }
               if (serverContent?.turnComplete && hasActualContent) {
-                safeSend({ turnComplete: true });
+                const spokenFallbackText = formatResponseText(turnOutputTextBuffer);
+                const needsAudioSynthesis = !emittedAudioThisTurn && Boolean(spokenFallbackText) && spokenFallbackText !== 'DriveLogic ready.';
+                emittedAudioThisTurn = false;
+                turnOutputTextBuffer = '';
+                if (needsAudioSynthesis) {
+                  const myTurnGen = clientTurnGen;
+                  const isTurnCancelled = () => myTurnGen !== clientTurnGen || isInterrupted;
+                  safeSend({ turnComplete: true, serverAudioAsync: true });
+                  void (async () => {
+                    const ttsAi = getGenAI(clientInitData?.apiKey);
+                    const streamed = await streamEclipseVoiceAudio(
+                      ttsAi,
+                      spokenFallbackText,
+                      (pcmChunk) => safeSend({ audio: pcmChunk }),
+                      isTurnCancelled,
+                      clientInitData?.apiKey
+                    );
+                    if (!streamed && !isTurnCancelled()) {
+                      safeSend({ audioFallback: true, text: spokenFallbackText });
+                    }
+                  })();
+                } else {
+                  safeSend({ turnComplete: true });
+                }
               }
 
               // Handle function declarations in Gemini Live: acknowledge immediately so audio stream never stalls
@@ -2704,6 +2723,8 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
             },
             onerror: (liveErr: any) => {
               session = null;
+              emittedAudioThisTurn = false;
+              turnOutputTextBuffer = '';
               if (pendingTextForTurn && !turnHasReplied) {
                 const textToProcess = pendingTextForTurn;
                 pendingTextForTurn = null;
@@ -2716,6 +2737,8 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
             },
             onclose: () => {
               session = null;
+              emittedAudioThisTurn = false;
+              turnOutputTextBuffer = '';
               if (pendingTextForTurn && !turnHasReplied) {
                 const textToProcess = pendingTextForTurn;
                 pendingTextForTurn = null;
@@ -2726,8 +2749,34 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
                 handleFallbackChatResponse(textToProcess);
               }
             }
-          }
-        });
+          };
+
+        const liveConfig = {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+          },
+          outputAudioTranscription: {},
+          inputAudioTranscription: {},
+          systemInstruction: dynamicInstruction,
+          tools: [
+            { functionDeclarations: DRIVE_LOGIC_FUNCTION_DECLARATIONS }
+          ]
+        };
+
+        try {
+          session = await ai.live.connect({
+            model: 'gemini-4-live',
+            config: liveConfig,
+            callbacks: liveCallbacks
+          });
+        } catch {
+          session = await ai.live.connect({
+            model: 'gemini-3.8-live',
+            config: liveConfig,
+            callbacks: liveCallbacks
+          });
+        }
 
         if (session?.conn?.ws) {
           session.conn.ws.on?.('error', () => {});
@@ -2956,7 +3005,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
     });
   });
 
-  // Pre-warm common Eclipse TTS voice responses in background for 0ms instant command playback
+  // Single lightweight startup greeting pre-warm (avoids redundant TTS quota burn on boot)
   setTimeout(() => {
     prewarmTtsAudioCache().catch(() => {});
   }, 500);
